@@ -1,0 +1,1593 @@
+#!/usr/bin/env python3
+"""yas: a persistent left-side workspace sidebar for tmux.
+
+Two entry points:
+  sidebar.py toggle   open/close the sidebar in the current window
+  sidebar.py ui       run the sidebar TUI inside its tmux pane
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import fcntl
+import hashlib
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+SCRIPT_PATH = Path(__file__).resolve()
+sys.path.insert(0, str(SCRIPT_PATH.parent))
+
+import model  # noqa: E402
+
+MIN_SIDEBAR_WIDTH = 12
+MIN_MAIN_WIDTH = 20
+
+TRUTHY = ("1", "on", "true", "yes")
+
+
+class TmuxError(RuntimeError):
+    pass
+
+
+def tmux(args: Sequence[object]) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(
+            ["tmux", *[str(a) for a in args]],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as exc:  # tmux binary missing
+        raise TmuxError("tmux not found") from exc
+
+
+def tmux_out(args: Sequence[object]) -> str:
+    result = tmux(args)
+    if result.returncode != 0:
+        message = result.stderr.strip() or "tmux command failed"
+        raise TmuxError(message)
+    return result.stdout
+
+
+def tmux_ok(args: Sequence[object]) -> bool:
+    return tmux(args).returncode == 0
+
+
+def notify(message: str) -> None:
+    print(message, file=sys.stderr)
+    tmux(["display-message", "-d", "2500", message])
+
+
+def tmux_server_key() -> str:
+    env = os.environ.get("TMUX", "")
+    if env:
+        return env.split(",", 1)[0]
+    result = tmux(["display-message", "-p", "#{socket_path}"])
+    if result.returncode == 0 and result.stdout.strip():
+        return result.stdout.strip()
+    return "default"
+
+
+@contextmanager
+def window_lock(window_id: str):
+    """Serialize sidebar creation for a window across hook/toggle processes."""
+    server = hashlib.sha1(tmux_server_key().encode()).hexdigest()[:12]
+    name = f"yas-{os.getuid()}-{server}-{window_id.lstrip('@')}.lock"
+    path = Path(tempfile.gettempdir()) / name
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+@dataclass
+class Config:
+    width: int = 27
+    position: str = "left"
+    refresh: float = 1.0
+    extra_agents: tuple[str, ...] = ()
+    auto: bool = False
+
+    @classmethod
+    def load(cls) -> "Config":
+        def option(name: str) -> str:
+            result = tmux(["show-options", "-gqv", name])
+            return result.stdout.strip() if result.returncode == 0 else ""
+
+        try:
+            width = int(option("@yas-width") or 27)
+        except ValueError:
+            width = 27
+        width = max(MIN_SIDEBAR_WIDTH, min(width, 200))
+
+        position = option("@yas-position").lower()
+        if position not in ("left", "right"):
+            position = "left"
+
+        try:
+            refresh = float(option("@yas-refresh") or 1.0)
+        except ValueError:
+            refresh = 1.0
+        refresh = max(0.2, min(refresh, 60.0))
+
+        raw_agents = option("@yas-agents")
+        extra_agents = tuple(
+            name.strip().lower() for name in raw_agents.split(",") if name.strip()
+        )
+        auto = option("@yas-auto").strip().lower() in TRUTHY
+        return cls(
+            width=width,
+            position=position,
+            refresh=refresh,
+            extra_agents=extra_agents,
+            auto=auto,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Tmux queries
+# ---------------------------------------------------------------------------
+
+
+def resolve_pane_context() -> tuple[str, str, str] | None:
+    """Return (pane_id, window_id, session_id) for the invoking pane."""
+    candidates: list[str] = []
+    for env_name in ("YAS_PANE", "TMUX_PANE"):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            candidates.append(value)
+    candidates.append("")
+    fmt = model.SEP.join(["#{pane_id}", "#{window_id}", "#{session_id}"])
+    for candidate in candidates:
+        args: list[str] = ["display-message", "-p"]
+        if candidate:
+            args.extend(["-t", candidate])
+        args.append(fmt)
+        result = tmux(args)
+        if result.returncode != 0:
+            continue
+        parts = result.stdout.rstrip("\n").split(model.SEP)
+        if len(parts) == 3 and parts[0].startswith("%"):
+            return parts[0], parts[1], parts[2]
+    return None
+
+
+def list_panes_for_window(window_id: str) -> list[tuple[str, str, str, str, str]]:
+    """Return (pane_id, pane_active, window_id, @yas_sidebar, @yas_return_pane)."""
+    fmt = model.SEP.join(
+        ["#{pane_id}", "#{pane_active}", "#{window_id}", "#{@yas_sidebar}", "#{@yas_return_pane}"]
+    )
+    result = tmux(["list-panes", "-t", window_id, "-F", fmt])
+    if result.returncode != 0:
+        return []
+    entries: list[tuple[str, str, str, str, str]] = []
+    for line in result.stdout.splitlines():
+        parts = line.split(model.SEP)
+        if len(parts) >= 5:
+            entries.append((parts[0], parts[1], parts[2], parts[3], parts[4]))
+    return entries
+
+
+def fetch_process_table() -> dict[int, model.Proc]:
+    for args in (
+        ["ps", "-axo", "pid=,ppid=,args="],
+        ["ps", "-eo", "pid=,ppid=,args="],
+    ):
+        try:
+            result = subprocess.run(args, capture_output=True, text=True)
+        except OSError:
+            continue
+        if result.returncode == 0 and result.stdout.strip():
+            return model.parse_process_table(result.stdout)
+    return {}
+
+
+def fetch_snapshot(cfg: Config) -> model.Snapshot:
+    fmt = model.SEP.join("#{" + field + "}" for field in model.PANE_FIELDS)
+    output = tmux_out(["list-panes", "-a", "-F", fmt])
+    panes = model.parse_panes_output(output)
+    procs = fetch_process_table()
+    model.detect_agents(panes, procs, cfg.extra_agents)
+    return model.build_snapshot(panes)
+
+
+def sidebar_pane_command() -> str:
+    return "exec " + shlex.join([sys.executable, str(SCRIPT_PATH), "ui"])
+
+
+LAYOUT_OPTIONS = (
+    "@yas_prev_layout",
+    "@yas_prev_width",
+    "@yas_prev_height",
+    "@yas_prev_panes",
+)
+
+
+def list_pane_geometry(window_id: str) -> list[tuple[str, int, int, int, int, bool]]:
+    fmt = model.SEP.join(
+        [
+            "#{pane_id}",
+            "#{pane_left}",
+            "#{pane_top}",
+            "#{pane_width}",
+            "#{pane_height}",
+            "#{@yas_sidebar}",
+        ]
+    )
+    result = tmux(["list-panes", "-t", window_id, "-F", fmt])
+    if result.returncode != 0:
+        return []
+    panes: list[tuple[str, int, int, int, int, bool]] = []
+    for line in result.stdout.splitlines():
+        parts = line.split(model.SEP)
+        if len(parts) < 6:
+            continue
+        try:
+            left = int(parts[1])
+            top = int(parts[2])
+            width = int(parts[3])
+            height = int(parts[4])
+        except ValueError:
+            continue
+        panes.append((parts[0], left, top, width, height, parts[5] in TRUTHY))
+    return panes
+
+
+def find_full_height_edge_pane(
+    window_id: str,
+    window_width: int,
+    window_height: int,
+    position: str,
+    sidebar_width: int,
+) -> str | None:
+    """Find a pane at the sidebar edge that spans the full window height.
+
+    Splitting that pane directly avoids tmux's full-window proportional resize,
+    which otherwise shrinks every pane and lets widths drift across toggles.
+    """
+    for pane_id, left, top, pane_width, pane_height, is_sidebar in list_pane_geometry(
+        window_id
+    ):
+        if is_sidebar or top != 0 or pane_height != window_height:
+            continue
+        touches_edge = (
+            left == 0
+            if position == "left"
+            else left + pane_width == window_width
+        )
+        if not touches_edge:
+            continue
+        if pane_width < sidebar_width + 1 + MIN_MAIN_WIDTH:
+            continue
+        return pane_id
+    return None
+
+
+def clear_saved_layout(window_id: str) -> None:
+    for option in LAYOUT_OPTIONS:
+        tmux(["set-option", "-wu", "-t", window_id, option])
+
+
+def save_layout_state(
+    window_id: str,
+    layout: str,
+    width: int,
+    height: int,
+    pane_ids: set[str],
+) -> None:
+    tmux(["set-option", "-w", "-t", window_id, "@yas_prev_layout", layout])
+    tmux(["set-option", "-w", "-t", window_id, "@yas_prev_width", str(width)])
+    tmux(["set-option", "-w", "-t", window_id, "@yas_prev_height", str(height)])
+    tmux(
+        [
+            "set-option",
+            "-w",
+            "-t",
+            window_id,
+            "@yas_prev_panes",
+            ",".join(sorted(pane_ids)),
+        ]
+    )
+
+
+def read_saved_layout(
+    window_id: str,
+) -> tuple[str, str, str, set[str]] | None:
+    layout = tmux(
+        ["show-options", "-wqv", "-t", window_id, "@yas_prev_layout"]
+    )
+    if layout.returncode != 0:
+        return None
+    layout_value = layout.stdout.rstrip("\n")
+    if not layout_value:
+        return None
+    width = tmux(
+        ["show-options", "-wqv", "-t", window_id, "@yas_prev_width"]
+    )
+    height = tmux(
+        ["show-options", "-wqv", "-t", window_id, "@yas_prev_height"]
+    )
+    panes = tmux(
+        ["show-options", "-wqv", "-t", window_id, "@yas_prev_panes"]
+    )
+    if width.returncode != 0 or height.returncode != 0 or panes.returncode != 0:
+        return None
+    pane_ids = {pane_id for pane_id in panes.stdout.strip().split(",") if pane_id}
+    return (
+        layout_value,
+        width.stdout.strip(),
+        height.stdout.strip(),
+        pane_ids,
+    )
+
+
+def restore_saved_layout(
+    window_id: str, saved: tuple[str, str, str, set[str]]
+) -> None:
+    layout, saved_width, saved_height, saved_panes = saved
+    dims = tmux(
+        [
+            "display-message",
+            "-p",
+            "-t",
+            window_id,
+            model.SEP.join(["#{window_width}", "#{window_height}"]),
+        ]
+    )
+    if dims.returncode != 0:
+        return
+    parts = dims.stdout.rstrip("\n").split(model.SEP)
+    if len(parts) < 2:
+        return
+    if parts[0] != saved_width or parts[1] != saved_height:
+        return
+    current_panes = {entry[0] for entry in list_panes_for_window(window_id)}
+    if current_panes != saved_panes:
+        return
+    tmux(["select-layout", "-t", window_id, layout])
+
+
+def remove_sidebar_pane(sidebar_pane: str, window_id: str) -> None:
+    saved = read_saved_layout(window_id)
+    clear_saved_layout(window_id)
+    restore_rename_format(window_id)
+    tmux(["kill-pane", "-t", sidebar_pane])
+    if saved is not None:
+        restore_saved_layout(window_id, saved)
+
+
+def open_sidebar(
+    window_id: str,
+    *,
+    cfg: Config,
+    return_pane: str | None = None,
+    target: str | None = None,
+    client: str | None = None,
+) -> str | None:
+    """Spawn a sidebar pane in window_id; returns the new pane id or None."""
+    probe = target or window_id
+    fmt = model.SEP.join(
+        [
+            "#{window_id}",
+            "#{window_width}",
+            "#{window_zoomed_flag}",
+            "#{pane_current_path}",
+            "#{automatic-rename}",
+        ]
+    )
+    result = tmux(["display-message", "-p", "-t", probe, fmt])
+    if result.returncode != 0:
+        return None
+    parts = result.stdout.rstrip("\n").split(model.SEP)
+    if len(parts) < 5:
+        return None
+    probe_window, width_value, zoomed, cwd, auto_rename = parts[:5]
+    try:
+        window_width = int(width_value)
+    except ValueError:
+        return None
+    if window_width <= 0:
+        return None
+    # Keep at least MIN_MAIN_WIDTH columns for the main pane plus one border cell.
+    available = window_width - MIN_MAIN_WIDTH - 1
+    width = min(cfg.width, available)
+    if width < MIN_SIDEBAR_WIDTH:
+        return None
+    if zoomed == "1":
+        tmux(["resize-pane", "-Z", "-t", probe_window])
+    height_result = tmux(
+        ["display-message", "-p", "-t", probe_window, "#{window_height}"]
+    )
+    if height_result.returncode != 0:
+        return None
+    try:
+        window_height = int(height_result.stdout.strip())
+    except ValueError:
+        return None
+    geometry = list_pane_geometry(probe_window)
+    edge_target = find_full_height_edge_pane(
+        probe_window,
+        window_width,
+        window_height,
+        cfg.position,
+        width,
+    )
+    use_edge_split = edge_target is not None
+    previous_layout: tuple[str, int, int, set[str]] | None = None
+    if not use_edge_split:
+        layout_result = tmux(
+            ["display-message", "-p", "-t", probe_window, "#{window_layout}"]
+        )
+        if layout_result.returncode == 0:
+            previous_layout = (
+                layout_result.stdout.rstrip("\n"),
+                window_width,
+                window_height,
+                {
+                    pane_id
+                    for pane_id, _left, _top, _w, _h, is_sidebar in geometry
+                    if not is_sidebar
+                },
+            )
+    clear_saved_layout(probe_window)
+    split_args: list[object] = [
+        "split-window",
+        "-t",
+        edge_target if use_edge_split else (target or window_id),
+        "-l",
+        width,
+        "-h",
+    ]
+    if cfg.position == "left":
+        split_args.append("-b")
+    if not use_edge_split:
+        split_args.append("-f")
+    split_args.extend(
+        ["-d", "-P", "-F", "#{pane_id}", "-c", cwd, sidebar_pane_command()]
+    )
+    result = tmux(split_args)
+    if result.returncode != 0:
+        return None
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if not lines or not lines[0].startswith("%"):
+        return None
+    new_pane = lines[0]
+    tmux(["set-option", "-p", "-t", new_pane, "@yas_sidebar", "1"])
+    if return_pane:
+        tmux(["set-option", "-p", "-t", new_pane, "@yas_return_pane", return_pane])
+    if client:
+        tmux(["set-option", "-p", "-t", new_pane, "@yas_client", client])
+    if previous_layout is not None:
+        layout_value, saved_width, saved_height, pane_ids = previous_layout
+        save_layout_state(
+            probe_window,
+            layout_value,
+            saved_width,
+            saved_height,
+            pane_ids,
+        )
+    # Keep the window's name stable while the sidebar pane (whose command is
+    # python) is focused, without stopping automatic-rename in the main pane.
+    if auto_rename in TRUTHY:
+        install_rename_guard(probe_window, new_pane)
+    return new_pane
+
+
+def default_rename_format() -> str:
+    result = tmux(["show-options", "-gqv", "automatic-rename-format"])
+    if result.returncode == 0 and result.stdout.strip():
+        return result.stdout.rstrip("\n")
+    return "#{?pane_in_mode,[tmux],#{pane_current_command}}#{?pane_dead,[dead],}"
+
+
+def install_rename_guard(window_id: str, sidebar_pane: str) -> None:
+    """Wrap automatic-rename-format so focusing the sidebar keeps the name.
+
+    When the sidebar pane is active the format returns the current window name
+    (no visible change); when the main pane is active the original format runs.
+    """
+    local = tmux(
+        ["show-options", "-wqv", "-t", window_id, "automatic-rename-format"]
+    )
+    local_value = local.stdout.rstrip("\n") if local.returncode == 0 else ""
+    if local_value:
+        base = local_value
+        tmux(["set-option", "-w", "-t", window_id, "@yas_rename_format_local", "1"])
+        tmux(
+            ["set-option", "-w", "-t", window_id, "@yas_rename_format_prev", local_value]
+        )
+    else:
+        base = default_rename_format()
+        tmux(["set-option", "-w", "-t", window_id, "@yas_rename_format_local", "0"])
+        tmux(["set-option", "-wu", "-t", window_id, "@yas_rename_format_prev"])
+    wrapped = "#{?#{==:#{pane_id}," + sidebar_pane + "},#{window_name}," + base + "}"
+    tmux(["set-option", "-w", "-t", window_id, "automatic-rename-format", wrapped])
+
+
+def restore_rename_format(window_id: str) -> None:
+    local = tmux(
+        ["show-options", "-wqv", "-t", window_id, "@yas_rename_format_local"]
+    )
+    if local.returncode != 0:
+        return
+    was_local = local.stdout.strip() == "1"
+    prev = tmux(
+        ["show-options", "-wqv", "-t", window_id, "@yas_rename_format_prev"]
+    )
+    if was_local and prev.returncode == 0:
+        prev_value = prev.stdout[:-1] if prev.stdout.endswith("\n") else prev.stdout
+        if prev_value:
+            tmux(
+                ["set-option", "-w", "-t", window_id, "automatic-rename-format", prev_value]
+            )
+        else:
+            tmux(["set-option", "-wu", "-t", window_id, "automatic-rename-format"])
+    else:
+        tmux(["set-option", "-wu", "-t", window_id, "automatic-rename-format"])
+    tmux(["set-option", "-wu", "-t", window_id, "@yas_rename_format_local"])
+    tmux(["set-option", "-wu", "-t", window_id, "@yas_rename_format_prev"])
+
+
+# ---------------------------------------------------------------------------
+# Toggle command
+# ---------------------------------------------------------------------------
+
+
+def global_closed() -> bool:
+    result = tmux(["show-options", "-gqv", "@yas_closed"])
+    return result.returncode == 0 and result.stdout.strip().lower() in TRUTHY
+
+
+def set_global_closed(closed: bool) -> None:
+    tmux(["set-option", "-g", "@yas_closed", "1" if closed else "0"])
+
+
+PINNED_OPTION = "@yas-pinned"
+
+
+def read_pinned_ids() -> list[str]:
+    result = tmux(["show-options", "-gqv", PINNED_OPTION])
+    if result.returncode != 0:
+        return []
+    ids: list[str] = []
+    seen: set[str] = set()
+    for part in result.stdout.split(","):
+        window_id = part.strip()
+        if window_id.startswith("@") and window_id not in seen:
+            seen.add(window_id)
+            ids.append(window_id)
+    return ids
+
+
+def write_pinned_ids(ids: Sequence[str]) -> None:
+    clean: list[str] = []
+    seen: set[str] = set()
+    for window_id in ids:
+        window_id = str(window_id).strip()
+        if window_id.startswith("@") and window_id not in seen:
+            seen.add(window_id)
+            clean.append(window_id)
+    if clean:
+        tmux(["set-option", "-g", PINNED_OPTION, ",".join(clean)])
+    else:
+        tmux(["set-option", "-gu", PINNED_OPTION])
+
+
+def any_sidebar() -> bool:
+    result = tmux(["list-panes", "-a", "-F", "#{@yas_sidebar}"])
+    if result.returncode != 0:
+        return False
+    return any(
+        line.strip().lower() in TRUTHY
+        for line in result.stdout.splitlines()
+        if line.strip()
+    )
+
+
+def cmd_toggle(cfg: Config) -> int:
+    context = resolve_pane_context()
+    if context is None:
+        notify("yas: cannot determine current pane")
+        return 1
+    pane_id, window_id, _session_id = context
+    if cfg.auto:
+        return cmd_toggle_all(cfg, pane_id, window_id)
+    with window_lock(window_id):
+        entries = list_panes_for_window(window_id)
+        if not entries:
+            notify("yas: cannot list panes in current window")
+            return 1
+        sidebars = [entry for entry in entries if entry[3] in TRUTHY]
+        if sidebars:
+            visible_ids = {entry[0] for entry in entries if entry[3] not in TRUTHY}
+            for sidebar_id, active, window, _flag, return_pane in sidebars:
+                if active == "1" and return_pane in visible_ids:
+                    tmux(["select-pane", "-t", return_pane])
+                remove_sidebar_pane(sidebar_id, window)
+            return 0
+        client = os.environ.get("YAS_CLIENT", "").strip() or None
+        new_pane = open_sidebar(
+            window_id,
+            cfg=cfg,
+            return_pane=pane_id,
+            target=pane_id,
+            client=client,
+        )
+        if new_pane is None:
+            notify("yas: window too narrow for sidebar")
+            return 1
+        tmux(["select-pane", "-t", new_pane])
+        return 0
+
+
+def cmd_toggle_all(cfg: Config, pane_id: str, window_id: str) -> int:
+    """Persistent mode: toggle every sidebar in every session/window together."""
+    if global_closed() or not any_sidebar():
+        set_global_closed(False)
+        client = os.environ.get("YAS_CLIENT", "").strip() or None
+        result = tmux(["list-windows", "-a", "-F", "#{window_id}"])
+        if result.returncode != 0:
+            notify("yas: cannot list windows")
+            return 1
+        for line in result.stdout.splitlines():
+            wid = line.strip()
+            if not wid.startswith("@"):
+                continue
+            with window_lock(wid):
+                ensure_window_locked(
+                    cfg,
+                    wid,
+                    prefer_pane=pane_id if wid == window_id else None,
+                    client=client if wid == window_id else None,
+                )
+        origin_sidebar = next(
+            (
+                entry[0]
+                for entry in list_panes_for_window(window_id)
+                if entry[3] in TRUTHY
+            ),
+            None,
+        )
+        if origin_sidebar is None:
+            notify("yas: window too narrow for sidebar")
+            return 1
+        tmux(["select-pane", "-t", origin_sidebar])
+        return 0
+    set_global_closed(True)
+    close_all_sidebars(window_id)
+    return 0
+
+
+def close_all_sidebars(origin_window_id: str | None = None) -> None:
+    result = tmux(["list-windows", "-a", "-F", "#{window_id}"])
+    if result.returncode != 0:
+        return
+    window_ids = [
+        line.strip()
+        for line in result.stdout.splitlines()
+        if line.strip().startswith("@")
+    ]
+    if origin_window_id:
+        # Closing our own pane kills the process running this loop; do it last.
+        window_ids.sort(key=lambda wid: wid == origin_window_id)
+    for window_id in window_ids:
+        with window_lock(window_id):
+            entries = list_panes_for_window(window_id)
+            if not entries:
+                continue
+            sidebars = [entry for entry in entries if entry[3] in TRUTHY]
+            if not sidebars:
+                # A sidebar process may have exited and closed its pane before
+                # this sweep ran; restore/clean its saved fallback layout.
+                saved = read_saved_layout(window_id)
+                if saved is not None:
+                    clear_saved_layout(window_id)
+                    restore_saved_layout(window_id, saved)
+                continue
+            visible_ids = {entry[0] for entry in entries if entry[3] not in TRUTHY}
+            for sidebar_id, active, window, _flag, return_pane in sidebars:
+                if active == "1" and return_pane in visible_ids:
+                    tmux(["select-pane", "-t", return_pane])
+                remove_sidebar_pane(sidebar_id, window)
+
+
+def cmd_close_all(cfg: Config) -> int:
+    set_global_closed(True)
+    close_all_sidebars()
+    return 0
+
+
+def ensure_window_locked(
+    cfg: Config,
+    window_id: str,
+    *,
+    prefer_pane: str | None = None,
+    client: str | None = None,
+) -> bool:
+    """Create a sidebar in window_id if persistent mode is open and it is missing."""
+    if global_closed():
+        return False
+    entries = list_panes_for_window(window_id)
+    if not entries:
+        return False
+    if any(entry[3] in TRUTHY for entry in entries):
+        return False
+    if prefer_pane and any(entry[0] == prefer_pane for entry in entries):
+        target = prefer_pane
+    else:
+        target = next(
+            (entry[0] for entry in entries if entry[1] == "1"), entries[0][0]
+        )
+    new_pane = open_sidebar(
+        window_id,
+        cfg=cfg,
+        return_pane=target,
+        target=target,
+        client=client,
+    )
+    return new_pane is not None
+
+
+def cmd_ensure(cfg: Config, window_id: str) -> int:
+    if not cfg.auto or not window_id.startswith("@"):
+        return 0
+    with window_lock(window_id):
+        ensure_window_locked(cfg, window_id)
+    return 0
+
+
+def cmd_ensure_all(cfg: Config) -> int:
+    if not cfg.auto or global_closed():
+        return 0
+    result = tmux(["list-windows", "-a", "-F", "#{window_id}"])
+    if result.returncode != 0:
+        return 0
+    for line in result.stdout.splitlines():
+        window_id = line.strip()
+        if not window_id.startswith("@"):
+            continue
+        with window_lock(window_id):
+            ensure_window_locked(cfg, window_id)
+    return 0
+
+
+def close_sidebar(pane_id: str, *, select_return: bool = True) -> None:
+    """Close a sidebar pane, restoring its return pane when it is focused."""
+    fmt = model.SEP.join(
+        ["#{pane_active}", "#{window_id}", "#{@yas_return_pane}", "#{@yas_sidebar}"]
+    )
+    result = tmux(["display-message", "-p", "-t", pane_id, fmt])
+    if result.returncode != 0:
+        return
+    parts = result.stdout.rstrip("\n").split(model.SEP)
+    if len(parts) < 4:
+        return
+    active, window_id, return_pane, is_sidebar = parts[:4]
+    if is_sidebar not in TRUTHY:
+        return  # never kill panes that are not ours
+    if select_return and active == "1" and return_pane:
+        visible = {
+            entry[0]
+            for entry in list_panes_for_window(window_id)
+            if entry[3] not in TRUTHY
+        }
+        if return_pane in visible:
+            tmux(["select-pane", "-t", return_pane])
+    remove_sidebar_pane(pane_id, window_id)
+
+
+def cmd_ui(cfg: Config) -> int:
+    own_pane = os.environ.get("TMUX_PANE", "").strip()
+    if not own_pane:
+        print("yas: TMUX_PANE is not set", file=sys.stderr)
+        return 1
+    holder: dict[str, "SidebarApp"] = {}
+
+    def run(stdscr: curses.window) -> None:
+        app = SidebarApp(stdscr, cfg)
+        holder["app"] = app
+        app.run()
+
+    try:
+        curses.wrapper(run)
+    except KeyboardInterrupt:
+        pass
+    app = holder.get("app")
+    if app is None:
+        return 0
+    if app.action == "hide":
+        if cfg.auto:
+            set_global_closed(True)
+            try:
+                helper = subprocess.Popen(
+                    [sys.executable, str(SCRIPT_PATH), "close-all"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                helper.wait()
+            except OSError:
+                close_all_sidebars()
+        else:
+            close_sidebar(own_pane, select_return=True)
+    elif app.action in ("quit", "move"):
+        close_sidebar(own_pane, select_return=(app.action == "quit"))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Curses UI
+# ---------------------------------------------------------------------------
+
+
+class SidebarApp:
+    def __init__(self, stdscr: curses.window, cfg: Config) -> None:
+        self.stdscr = stdscr
+        self.cfg = cfg
+        self.home = os.environ.get("HOME") or str(Path.home())
+        self.own_pane = os.environ.get("TMUX_PANE", "").strip()
+        self.snapshot: model.Snapshot | None = None
+        self.rows: list[model.Row] = []
+        self.expanded_sessions: set[str] = set()
+        self.expanded_windows: set[str] = set()
+        self.known_sessions: set[str] = set()
+        self.known_windows: set[str] = set()
+        self.pinned: list[str] = []
+        self.initialized = False
+        self.selected_key: str | None = None
+        self.selected_index = 0
+        self.scroll = 0
+        self.focused = False
+        self.window_active = False
+        self.last_refresh = 0.0
+        self.error = ""
+        self.action: str | None = None
+        self.own_client = ""
+        self.pairs: dict[str, int] = {}
+        self.use_color = False
+        self.last_click_time = 0.0
+        self.last_click_row = -1
+
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        try:
+            curses.set_escdelay(25)
+        except (AttributeError, curses.error):
+            pass
+        self.stdscr.keypad(True)
+        self.init_colors()
+        try:
+            curses.mousemask(
+                curses.BUTTON1_CLICKED
+                | curses.BUTTON1_PRESSED
+                | curses.BUTTON1_DOUBLE_CLICKED,
+            )
+        except (AttributeError, curses.error):
+            pass
+        self.fetch_own_client()
+
+    # -- setup ------------------------------------------------------------
+
+    def init_colors(self) -> None:
+        if "NO_COLOR" in os.environ:
+            return
+        try:
+            if not curses.has_colors():
+                return
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+                background = -1
+            except curses.error:
+                background = curses.COLOR_BLACK
+            color_map = {
+                "accent": curses.COLOR_MAGENTA,
+                "working": curses.COLOR_GREEN,
+                "waiting": curses.COLOR_YELLOW,
+                "done": curses.COLOR_BLUE,
+                "error": curses.COLOR_RED,
+                "running": curses.COLOR_CYAN,
+                "idle": curses.COLOR_WHITE,
+            }
+            for pair_id, (name, fg) in enumerate(color_map.items(), start=1):
+                curses.init_pair(pair_id, fg, background)
+                self.pairs[name] = curses.color_pair(pair_id)
+            self.use_color = True
+        except curses.error:
+            self.use_color = False
+
+    def fetch_own_client(self) -> None:
+        if not self.own_pane:
+            return
+        result = tmux(["show-options", "-pv", "-t", self.own_pane, "@yas_client"])
+        if result.returncode == 0:
+            self.own_client = result.stdout.strip()
+
+    def style_attr(self, style: str, selected: bool = False) -> int:
+        attr = 0
+        if style in ("accent", "bold", "working", "waiting", "done", "error", "running"):
+            attr |= curses.A_BOLD
+        if style in ("muted", "idle") and not selected:
+            attr |= curses.A_DIM
+        if self.use_color and style in self.pairs:
+            attr |= self.pairs[style]
+        if selected:
+            attr |= curses.A_REVERSE
+        return attr
+
+    # -- state ------------------------------------------------------------
+
+    def load(self) -> None:
+        snapshot = fetch_snapshot(self.cfg)
+        self.snapshot = snapshot
+        own = snapshot.panes.get(self.own_pane)
+        if own is None:
+            self.action = "quit"
+            return
+        own_window = snapshot.windows.get(own.window_id)
+        if own_window is not None and not model.visible_panes(own_window):
+            self.action = "quit"
+            return
+        self.focused = bool(
+            own.active and own.window_active and own.session_attached
+        )
+        self.window_active = bool(own.window_active and own.session_attached)
+        session_ids = {session.id for session in snapshot.sessions}
+        window_ids = {
+            window.id for session in snapshot.sessions for window in session.windows
+        }
+        if not self.initialized:
+            self.expanded_sessions, self.expanded_windows = model.initial_expansion(
+                snapshot
+            )
+            self.initialized = True
+        else:
+            # New sessions/windows appear expanded; explicitly folded ones keep
+            # their collapsed state because they are already known.
+            self.expanded_sessions.update(session_ids - self.known_sessions)
+            self.expanded_windows.update(window_ids - self.known_windows)
+        self.expanded_sessions &= session_ids
+        self.expanded_windows &= window_ids
+        self.known_sessions = session_ids
+        self.known_windows = window_ids
+        raw_pinned = read_pinned_ids()
+        pinned = [window_id for window_id in raw_pinned if window_id in snapshot.windows]
+        if pinned != raw_pinned:
+            write_pinned_ids(pinned)
+        self.pinned = pinned
+        self.rebuild_rows()
+
+    def refresh_focus(self) -> None:
+        if not self.own_pane:
+            return
+        result = tmux(
+            [
+                "display-message",
+                "-p",
+                "-t",
+                self.own_pane,
+                "#{pane_active}#{window_active}#{session_attached}",
+            ]
+        )
+        if result.returncode != 0:
+            return
+        state = result.stdout.strip()
+        if len(state) < 3:
+            return
+        visible = state[1] == "1" and state[2] == "1"
+        self.focused = visible and state[0] == "1"
+        self.window_active = visible
+
+    def rebuild_rows(self) -> None:
+        if self.snapshot is None:
+            self.rows = []
+            return
+        own = self.snapshot.panes.get(self.own_pane)
+        own_session_id = None
+        own_window_id = None
+        if own is not None:
+            own_window = self.snapshot.windows.get(own.window_id)
+            own_window_id = own.window_id
+            own_session_id = own_window.session_id if own_window else None
+        self.rows = model.build_rows(
+            self.snapshot,
+            self.expanded_sessions,
+            self.expanded_windows,
+            own_session_id=own_session_id,
+            own_window_id=own_window_id,
+            home=self.home,
+            pinned_ids=self.pinned,
+        )
+        self.sync_selection(default_window_id=own_window_id, default_session_id=own_session_id)
+
+    def find_selectable(self, target: int, direction: int = 1) -> int | None:
+        if not self.rows:
+            return None
+        target = max(0, min(target, len(self.rows) - 1))
+        direction = 1 if direction >= 0 else -1
+        for step in (direction, -direction):
+            index = target
+            while 0 <= index < len(self.rows):
+                if model.is_selectable(self.rows[index]):
+                    return index
+                index += step
+        return None
+
+    def sync_selection(
+        self,
+        *,
+        default_window_id: str | None = None,
+        default_session_id: str | None = None,
+    ) -> None:
+        if not self.rows:
+            self.selected_index = 0
+            self.selected_key = None
+            self.scroll = 0
+            return
+        for index, row in enumerate(self.rows):
+            if row.key == self.selected_key:
+                self.selected_index = index
+                return
+        if self.selected_key is None:
+            if default_window_id is not None:
+                window_key = f"w:{default_window_id}"
+                for index, row in enumerate(self.rows):
+                    if row.key != window_key:
+                        continue
+                    for child in range(index + 1, len(self.rows)):
+                        if self.rows[child].depth <= row.depth:
+                            break
+                        if self.rows[child].kind == "pane" and self.rows[child].active:
+                            self.selected_index = child
+                            self.selected_key = self.rows[child].key
+                            return
+                    self.selected_index = index
+                    self.selected_key = window_key
+                    return
+            if default_session_id is not None:
+                session_key = f"s:{default_session_id}"
+                for index, row in enumerate(self.rows):
+                    if row.key == session_key:
+                        self.selected_index = index
+                        self.selected_key = session_key
+                        return
+            self.selected_index = 0
+        else:
+            self.selected_index = max(0, min(self.selected_index, len(self.rows) - 1))
+        index = self.find_selectable(self.selected_index, 1)
+        if index is None:
+            index = self.find_selectable(len(self.rows) - 1, -1)
+        if index is None:
+            self.selected_index = 0
+            self.selected_key = None
+            return
+        self.selected_index = index
+        self.selected_key = self.rows[index].key
+
+    def select_index(self, index: int) -> None:
+        if not self.rows:
+            return
+        target = self.find_selectable(index, 1)
+        if target is None:
+            target = self.find_selectable(len(self.rows) - 1, -1)
+        if target is None:
+            return
+        self.selected_index = target
+        self.selected_key = self.rows[target].key
+
+    def move_selection(self, delta: int) -> None:
+        if not self.rows or delta == 0:
+            return
+        if (
+            0 <= self.selected_index < len(self.rows)
+            and model.is_selectable(self.rows[self.selected_index])
+        ):
+            start = self.selected_index
+        else:
+            start = self.find_selectable(
+                self.selected_index, 1 if delta > 0 else -1
+            )
+            if start is None:
+                return
+        target = max(0, min(start + delta, len(self.rows) - 1))
+        selection = self.find_selectable(target, 1 if delta > 0 else -1)
+        if selection is None:
+            return
+        self.selected_index = selection
+        self.selected_key = self.rows[selection].key
+
+    def page_size(self) -> int:
+        try:
+            height, _ = self.stdscr.getmaxyx()
+        except curses.error:
+            return 1
+        footer = 1 if height >= 6 else 0
+        return max(1, height - 2 - footer)
+
+    def selected_row(self) -> model.Row | None:
+        if not self.rows:
+            return None
+        if 0 <= self.selected_index < len(self.rows):
+            return self.rows[self.selected_index]
+        return None
+
+    # -- folding ----------------------------------------------------------
+
+    def toggle_fold(self) -> None:
+        row = self.selected_row()
+        if row is None:
+            return
+        if row.kind == "session":
+            if row.expanded:
+                self.expanded_sessions.discard(row.session_id)
+            else:
+                self.expanded_sessions.add(row.session_id)
+            self.rebuild_rows()
+        elif row.kind == "window" and row.window_id:
+            if row.expanded:
+                self.expanded_windows.discard(row.window_id)
+            else:
+                self.expanded_windows.add(row.window_id)
+            self.rebuild_rows()
+
+    def expand_or_child(self) -> None:
+        row = self.selected_row()
+        if row is None:
+            return
+        if row.expandable and not row.expanded:
+            if row.kind == "session":
+                self.expanded_sessions.add(row.session_id)
+            elif row.kind == "window" and row.window_id:
+                self.expanded_windows.add(row.window_id)
+            self.rebuild_rows()
+            return
+        child = model.child_row_index(self.rows, self.selected_index)
+        if child is not None:
+            self.select_index(child)
+
+    def collapse_or_parent(self) -> None:
+        row = self.selected_row()
+        if row is None:
+            return
+        if row.expandable and row.expanded:
+            if row.kind == "session":
+                self.expanded_sessions.discard(row.session_id)
+            elif row.kind == "window" and row.window_id:
+                self.expanded_windows.discard(row.window_id)
+            self.rebuild_rows()
+            return
+        parent = model.parent_row_index(self.rows, self.selected_index)
+        if parent is not None:
+            self.select_index(parent)
+
+    # -- navigation -------------------------------------------------------
+
+    def pick_client(self, own_session: str) -> str | None:
+        fmt = model.SEP.join(["#{client_name}", "#{client_session}", "#{client_activity}"])
+        result = tmux(["list-clients", "-F", fmt])
+        if result.returncode != 0:
+            return self.own_client or None
+        clients: list[tuple[str, str, int]] = []
+        for line in result.stdout.splitlines():
+            parts = line.split(model.SEP)
+            if len(parts) >= 3:
+                try:
+                    activity = int(parts[2])
+                except ValueError:
+                    activity = 0
+                clients.append((parts[0], parts[1], activity))
+        by_name = {name: session for name, session, _ in clients}
+        if (
+            self.own_client
+            and self.own_client in by_name
+            and by_name[self.own_client] == own_session
+        ):
+            return self.own_client
+        attached = [
+            (activity, name)
+            for name, session, activity in clients
+            if session == own_session
+        ]
+        if attached:
+            return max(attached)[1]
+        if self.own_client and self.own_client in by_name:
+            return self.own_client
+        return None
+
+    def activate_selected(self) -> None:
+        row = self.selected_row()
+        if row is None:
+            return
+        try:
+            fresh = fetch_snapshot(self.cfg)
+        except TmuxError as exc:
+            self.error = str(exc)
+            return
+        own = fresh.panes.get(self.own_pane)
+        if own is None:
+            self.action = "quit"
+            return
+        own_window = fresh.windows.get(own.window_id)
+        own_session_id = own_window.session_id if own_window else own.session_id
+        own_session_name = own.session_name
+
+        target_window: model.Window | None = None
+        target_pane: model.Pane | None = None
+        if row.kind == "session":
+            windows = sorted(
+                (w for w in fresh.windows.values() if w.session_id == row.session_id),
+                key=lambda w: (w.index, w.id),
+            )
+            if not windows:
+                return
+            target_window = next((w for w in windows if w.active), windows[0])
+            target_pane = model.active_pane_for_window(target_window)
+        elif row.kind in ("window", "pinned"):
+            target_window = fresh.windows.get(row.window_id or "")
+            if target_window is not None:
+                target_pane = model.active_pane_for_window(target_window)
+        else:
+            target_pane = fresh.panes.get(row.pane_id or "")
+            if target_pane is not None:
+                if target_pane.sidebar:
+                    return
+                target_window = fresh.windows.get(target_pane.window_id)
+        if target_window is None or target_pane is None:
+            return
+
+        if target_window.id == own.window_id:
+            result = tmux(["select-pane", "-t", target_pane.id])
+            if result.returncode != 0:
+                self.error = result.stderr.strip() or "failed to select pane"
+            else:
+                self.error = ""
+                self.last_refresh = 0.0
+            return
+
+        client = self.pick_client(own_session_name)
+        existing_sidebar = next(iter(model.sidebar_panes(target_window)), None)
+        if existing_sidebar is None:
+            if self.cfg.auto:
+                with window_lock(target_window.id):
+                    ensure_window_locked(
+                        self.cfg,
+                        target_window.id,
+                        prefer_pane=target_pane.id,
+                        client=client,
+                    )
+            else:
+                open_sidebar(
+                    target_window.id,
+                    cfg=self.cfg,
+                    return_pane=target_pane.id,
+                    target=target_pane.id,
+                    client=client,
+                )
+        elif target_window.zoomed:
+            tmux(["resize-pane", "-Z", "-t", target_window.id])
+
+        select_window = tmux(["select-window", "-t", target_window.id])
+        if select_window.returncode != 0:
+            self.error = select_window.stderr.strip() or "failed to select window"
+            return
+        if target_window.session_id != own_session_id and client:
+            tmux(["switch-client", "-c", client, "-t", target_window.session_id])
+        select_pane = tmux(["select-pane", "-t", target_pane.id])
+        if select_pane.returncode != 0:
+            self.error = select_pane.stderr.strip() or "failed to select pane"
+        else:
+            self.error = ""
+        if self.cfg.auto:
+            # Persistent mode: every window keeps its own sidebar. Leave this
+            # window's sidebar in place and let the target window use its own.
+            return
+        # Manual mode: the sidebar moved to the target window; close this old pane.
+        self.action = "move"
+
+    def toggle_pin(self) -> None:
+        row = self.selected_row()
+        if row is None or self.snapshot is None:
+            return
+        target = row.window_id
+        if target is None and row.kind == "session":
+            session = next(
+                (s for s in self.snapshot.sessions if s.id == row.session_id),
+                None,
+            )
+            if session is not None and session.windows:
+                active = [w for w in session.windows if w.active]
+                target = (active[0] if active else session.windows[0]).id
+        if not target:
+            return
+        pinned = list(self.pinned)
+        if target in pinned:
+            pinned.remove(target)
+        else:
+            pinned.append(target)
+        valid = set(self.snapshot.windows)
+        pinned = [window_id for window_id in pinned if window_id in valid]
+        write_pinned_ids(pinned)
+        self.pinned = pinned
+        self.rebuild_rows()
+
+    # -- input ------------------------------------------------------------
+
+    def handle_key(self, ch: int) -> None:
+        if ch in (ord("q"), 27, 3):
+            self.action = "hide"
+            return
+        if self.error and ch == ord("r"):
+            self.last_refresh = 0.0
+            return
+        if not self.rows:
+            return
+        if ch in (curses.KEY_UP, ord("k")):
+            self.move_selection(-1)
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            self.move_selection(1)
+        elif ch == curses.KEY_PPAGE:
+            self.move_selection(-self.page_size())
+        elif ch == curses.KEY_NPAGE:
+            self.move_selection(self.page_size())
+        elif ch in (curses.KEY_HOME, ord("g")):
+            self.select_index(0)
+        elif ch in (curses.KEY_END, ord("G")):
+            self.select_index(len(self.rows) - 1)
+        elif ch in (curses.KEY_ENTER, 10, 13):
+            self.activate_selected()
+        elif ch in (curses.KEY_RIGHT, ord("l")):
+            self.expand_or_child()
+        elif ch in (curses.KEY_LEFT, ord("h")):
+            self.collapse_or_parent()
+        elif ch == ord(" "):
+            self.toggle_fold()
+        elif ch == ord("p"):
+            self.toggle_pin()
+        elif ch == ord("r"):
+            self.last_refresh = 0.0
+        elif ch == curses.KEY_MOUSE:
+            self.handle_mouse()
+
+    def handle_mouse(self) -> None:
+        try:
+            _, _mx, my, _, bstate = curses.getmouse()
+        except curses.error:
+            return
+        single = bool(bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED))
+        double = bool(bstate & curses.BUTTON1_DOUBLE_CLICKED)
+        if not (single or double):
+            return
+        try:
+            height, _ = self.stdscr.getmaxyx()
+        except curses.error:
+            return
+        footer = 1 if height >= 6 else 0
+        list_top = 2
+        list_bottom = height - footer
+        if not (list_top <= my < list_bottom):
+            return
+        index = self.scroll + (my - list_top)
+        if not (0 <= index < len(self.rows)):
+            return
+        if not model.is_selectable(self.rows[index]):
+            return
+        row = self.rows[index]
+        if double:
+            self.select_index(index)
+            if row.kind in ("window", "pinned", "pane") and row.window_id:
+                self.toggle_pin()
+            else:
+                self.activate_selected()
+            self.last_click_row = -1
+            self.last_click_time = 0.0
+            return
+        now = time.monotonic()
+        if index == self.last_click_row and now - self.last_click_time < 0.25:
+            return
+        self.last_click_row = index
+        self.last_click_time = now
+        self.select_index(index)
+        self.activate_selected()
+
+    # -- drawing ----------------------------------------------------------
+
+    def draw(self) -> None:
+        try:
+            height, width = self.stdscr.getmaxyx()
+        except curses.error:
+            return
+        if height <= 0 or width <= 0:
+            return
+        self.stdscr.erase()
+
+        session_name = ""
+        directory = ""
+        if self.snapshot is not None:
+            own = self.snapshot.panes.get(self.own_pane)
+            if own is not None:
+                own_window = self.snapshot.windows.get(own.window_id)
+                if own_window is not None:
+                    session_name = next(
+                        (
+                            s.name
+                            for s in self.snapshot.sessions
+                            if s.id == own_window.session_id
+                        ),
+                        "",
+                    )
+                    focused_pane = model.active_pane_for_window(own_window)
+                    if focused_pane is not None:
+                        directory = focused_pane.cwd
+        self.draw_segments(
+            0,
+            model.compose_header(session_name, width, directory, self.home),
+            width,
+        )
+        if height >= 2:
+            self.draw_segments(1, model.compose_rule(width), width)
+
+        footer_height = 1 if height >= 6 else 0
+        list_top = 2
+        list_bottom = height - footer_height
+        view_height = max(0, list_bottom - list_top)
+        content_top = list_top
+        rows_view_height = view_height
+
+        if self.error and view_height > 0:
+            self.draw_segments(
+                list_top, model.compose_error(self.error, width), width
+            )
+            content_top += 1
+            rows_view_height -= 1
+
+        if rows_view_height > 0:
+            if not self.rows:
+                self.draw_segments(
+                    content_top,
+                    model.compose_message("No panes", width),
+                    width,
+                )
+            else:
+                self.selected_index = max(
+                    0, min(self.selected_index, len(self.rows) - 1)
+                )
+                self.scroll = model.ensure_scroll(
+                    self.scroll, self.selected_index, rows_view_height, len(self.rows)
+                )
+                for offset in range(min(rows_view_height, len(self.rows))):
+                    row_index = self.scroll + offset
+                    if row_index >= len(self.rows):
+                        break
+                    segments = model.compose_row(
+                        self.rows[row_index], width, home=self.home
+                    )
+                    self.draw_segments(
+                        content_top + offset,
+                        segments,
+                        width,
+                        selected=(
+                            self.focused
+                            and row_index == self.selected_index
+                            and model.is_selectable(self.rows[row_index])
+                        ),
+                    )
+
+        if footer_height:
+            self.draw_segments(
+                height - 1, model.compose_footer(width), width
+            )
+        try:
+            self.stdscr.refresh()
+        except curses.error:
+            pass
+
+    def draw_segments(
+        self,
+        y: int,
+        segments: Sequence[tuple[str, str]],
+        width: int,
+        *,
+        selected: bool = False,
+    ) -> None:
+        x = 0
+        for text, style in segments:
+            if not text:
+                continue
+            remaining = width - x
+            if remaining <= 0:
+                break
+            piece = model.clip_text(text, remaining)
+            if not piece:
+                break
+            attr = self.style_attr(style, selected)
+            try:
+                self.stdscr.addnstr(y, x, piece, len(piece), attr)
+            except curses.error:
+                pass
+            x += model.display_width(piece)
+        if selected and x < width:
+            try:
+                self.stdscr.addnstr(
+                    y, x, " " * (width - x), width - x, curses.A_REVERSE
+                )
+            except curses.error:
+                pass
+
+    # -- main loop --------------------------------------------------------
+
+    def run(self) -> None:
+        if not self.own_pane:
+            self.action = "quit"
+            return
+        while self.action is None:
+            now = time.monotonic()
+            if self.snapshot is None or now - self.last_refresh >= self.cfg.refresh:
+                try:
+                    self.load()
+                    self.error = ""
+                except TmuxError as exc:
+                    self.error = str(exc)
+                self.last_refresh = now
+                if self.action is not None:
+                    break
+            if self.window_active:
+                self.refresh_focus()
+            self.draw()
+            remaining = self.cfg.refresh - (time.monotonic() - self.last_refresh)
+            focus_cap = 200 if (self.focused or self.window_active) else 500
+            timeout_ms = int(max(50, min(remaining * 1000, focus_cap)))
+            self.stdscr.timeout(timeout_ms)
+            try:
+                ch = self.stdscr.getch()
+            except KeyboardInterrupt:
+                self.action = "hide"
+                break
+            except curses.error:
+                continue
+            if ch != -1:
+                if ch != curses.KEY_RESIZE:
+                    self.focused = True
+                    self.window_active = True
+                self.handle_key(ch)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="sidebar.py")
+    parser.add_argument(
+        "command",
+        nargs="?",
+        default="ui",
+        choices=("ui", "toggle", "ensure", "ensure-all", "close-all"),
+    )
+    parser.add_argument("target", nargs="?")
+    args = parser.parse_args(argv)
+    cfg = Config.load()
+    if args.command == "toggle":
+        return cmd_toggle(cfg)
+    if args.command == "ensure":
+        return cmd_ensure(cfg, args.target or "")
+    if args.command == "ensure-all":
+        return cmd_ensure_all(cfg)
+    if args.command == "close-all":
+        return cmd_close_all(cfg)
+    return cmd_ui(cfg)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
