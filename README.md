@@ -123,6 +123,12 @@ set -g @yas-refresh 1
 set -g @yas-agents 'my-agent,local-llm'
 ```
 
+## tmux-resurrect
+
+If `tmux-resurrect` is installed, yas restores saved sidebar panes as live sidebars instead of leaving them as normal shells. Loading `yas.tmux` installs `post-save-layout`, `pre-restore-all`, and `post-restore-all` hooks; existing `@resurrect-hook-*` commands are preserved and chained. Set custom resurrect hooks before the plugin line so yas can capture them.
+
+On save, yas appends `yas_sidebar` and `yas_state` lines to the resurrect state file. On restore, it respawns the matching panes with the sidebar command, restores their return pane, client, rename guard, and persistent open/closed state, and suppresses auto-open hooks during restoration so restored windows do not get duplicate sidebars.
+
 ## Agent status
 
 Each poll inspects the process tree rooted at the pane's PID (`ps`) and matches the executable or script basename against known coding agents:
@@ -208,8 +214,9 @@ Hooks inherit `TMUX_PANE` when Claude Code runs inside the tmux pane. Adjust the
 
 - `yas.tmux` — TPM entry point; binds `@yas-key`, passes the invoking pane/client via tmux formats, and installs/removes the persistent-mode hooks when `@yas-auto` is on.
 - `scripts/toggle.sh` — finds Python 3 and runs the toggle command.
-- `scripts/sidebar.py` — tmux pane management, toggle/move/ensure logic, and the curses UI.
+- `scripts/sidebar.py` — tmux pane management, toggle/move/ensure logic, resurrect integration, and the curses UI.
 - `scripts/model.py` — pure parsing, process/agent detection, tree building, and row rendering.
+- `scripts/resurrect.sh` — launcher for tmux-resurrect hook commands.
 - `scripts/yas-status` — helper for setting per-pane agent/status options.
 
 Each running sidebar runs one `tmux list-panes`, one `show-options` read for `@yas-pinned`, and one `ps` per refresh interval. Sidebars in the active window also run a lightweight `display-message` focus probe every ~200ms. In persistent mode each window has its own sidebar process, so memory/CPU scales with the number of open windows.

@@ -12,8 +12,10 @@ import argparse
 import curses
 import fcntl
 import hashlib
+import json
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
@@ -555,6 +557,24 @@ def set_global_closed(closed: bool) -> None:
     tmux(["set-option", "-g", "@yas_closed", "1" if closed else "0"])
 
 
+RESURRECT_RESTORING_OPTION = "@yas_restoring"
+
+
+def is_restoring() -> bool:
+    result = tmux(["show-options", "-gqv", RESURRECT_RESTORING_OPTION])
+    return (
+        result.returncode == 0
+        and result.stdout.strip().lower() in TRUTHY
+    )
+
+
+def set_restoring(restoring: bool) -> None:
+    if restoring:
+        tmux(["set-option", "-g", RESURRECT_RESTORING_OPTION, "1"])
+    else:
+        tmux(["set-option", "-gu", RESURRECT_RESTORING_OPTION])
+
+
 PINNED_OPTION = "@yas-pinned"
 
 
@@ -718,7 +738,7 @@ def ensure_window_locked(
     client: str | None = None,
 ) -> bool:
     """Create a sidebar in window_id if persistent mode is open and it is missing."""
-    if global_closed():
+    if global_closed() or is_restoring():
         return False
     entries = list_panes_for_window(window_id)
     if not entries:
@@ -750,7 +770,7 @@ def cmd_ensure(cfg: Config, window_id: str) -> int:
 
 
 def cmd_ensure_all(cfg: Config) -> int:
-    if not cfg.auto or global_closed():
+    if not cfg.auto or global_closed() or is_restoring():
         return 0
     result = tmux(["list-windows", "-a", "-F", "#{window_id}"])
     if result.returncode != 0:
@@ -761,6 +781,335 @@ def cmd_ensure_all(cfg: Config) -> int:
             continue
         with window_lock(window_id):
             ensure_window_locked(cfg, window_id)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# tmux-resurrect integration
+# ---------------------------------------------------------------------------
+
+RESURRECT_SIDEBAR_LINE = "yas_sidebar"
+RESURRECT_STATE_LINE = "yas_state"
+RESURRECT_PANE_FIELDS = (
+    ("session_name", "#{session_name}"),
+    ("window_id", "#{window_id}"),
+    ("window_index", "#{window_index}"),
+    ("pane_id", "#{pane_id}"),
+    ("pane_index", "#{pane_index}"),
+    ("pane_active", "#{pane_active}"),
+    ("pane_current_path", "#{pane_current_path}"),
+    ("automatic_rename", "#{automatic-rename}"),
+    ("sidebar", "#{@yas_sidebar}"),
+    ("return_pane", "#{@yas_return_pane}"),
+    ("client", "#{@yas_client}"),
+)
+
+
+def is_truthy(value: str) -> bool:
+    return value.strip().lower() in TRUTHY
+
+
+def list_resurrect_panes() -> list[dict[str, str]]:
+    fmt = model.SEP.join(code for _name, code in RESURRECT_PANE_FIELDS)
+    result = tmux(["list-panes", "-a", "-F", fmt])
+    if result.returncode != 0:
+        return []
+    names = [name for name, _code in RESURRECT_PANE_FIELDS]
+    records: list[dict[str, str]] = []
+    for line in result.stdout.splitlines():
+        parts = line.split(model.SEP)
+        if len(parts) < len(names):
+            continue
+        records.append(dict(zip(names, parts)))
+    return records
+
+
+def resurrect_dir() -> Path:
+    result = tmux(["show-options", "-gqv", "@resurrect-dir"])
+    raw = result.stdout.rstrip("\n") if result.returncode == 0 else ""
+    if raw:
+        raw = raw.replace("$HOME", os.environ.get("HOME", ""))
+        raw = raw.replace("$HOSTNAME", socket.gethostname())
+        return Path(os.path.expanduser(raw))
+    home = os.environ.get("HOME") or str(Path.home())
+    legacy = Path(home) / ".tmux" / "resurrect"
+    if legacy.is_dir():
+        return legacy
+    data_home = os.environ.get("XDG_DATA_HOME")
+    base = Path(data_home) if data_home else Path(home) / ".local" / "share"
+    return base / "tmux" / "resurrect"
+
+
+def resurrect_last_file() -> Path | None:
+    last = resurrect_dir() / "last"
+    try:
+        target = last.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+    return target if target.is_file() else None
+
+
+def resurrect_metadata_lines() -> list[str]:
+    panes = list_resurrect_panes()
+    by_id = {pane["pane_id"]: pane for pane in panes}
+    lines: list[str] = []
+    for pane in panes:
+        if not is_truthy(pane["sidebar"]):
+            continue
+        entry: dict[str, str] = {
+            "session": pane["session_name"],
+            "window": pane["window_index"],
+            "pane": pane["pane_index"],
+        }
+        return_pane = by_id.get(pane["return_pane"].strip())
+        if (
+            return_pane is not None
+            and return_pane["window_id"] == pane["window_id"]
+            and return_pane["pane_id"] != pane["pane_id"]
+        ):
+            entry["return_pane"] = return_pane["pane_index"]
+        client = pane["client"].strip()
+        if client:
+            entry["client"] = client
+        lines.append(
+            RESURRECT_SIDEBAR_LINE
+            + "\t"
+            + json.dumps(entry, ensure_ascii=True)
+        )
+    lines.append(
+        RESURRECT_STATE_LINE
+        + "\t"
+        + json.dumps({"closed": global_closed()}, ensure_ascii=True)
+    )
+    return lines
+
+
+def update_resurrect_state_file(state_path: str) -> None:
+    if not state_path:
+        return
+    path = Path(state_path)
+    try:
+        data = path.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return
+    prefixes = (
+        RESURRECT_SIDEBAR_LINE + "\t",
+        RESURRECT_STATE_LINE + "\t",
+    )
+    lines = [
+        line for line in data.splitlines() if not line.startswith(prefixes)
+    ]
+    lines.extend(resurrect_metadata_lines())
+    content = "\n".join(lines) + "\n"
+    tmp = path.with_name(f".{path.name}.yas-{os.getpid()}.tmp")
+    try:
+        tmp.write_text(
+            content, encoding="utf-8", errors="surrogateescape"
+        )
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def read_resurrect_metadata(
+    state_file: Path,
+) -> tuple[list[dict[str, object]], dict[str, object] | None]:
+    try:
+        data = state_file.read_text(
+            encoding="utf-8", errors="surrogateescape"
+        )
+    except OSError:
+        return [], None
+    sidebars: list[dict[str, object]] = []
+    state: dict[str, object] | None = None
+    for line in data.splitlines():
+        if line.startswith(RESURRECT_SIDEBAR_LINE + "\t"):
+            try:
+                entry = json.loads(line.split("\t", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            if isinstance(entry, dict):
+                sidebars.append(entry)
+        elif line.startswith(RESURRECT_STATE_LINE + "\t"):
+            try:
+                raw = json.loads(line.split("\t", 1)[1])
+            except (IndexError, ValueError):
+                continue
+            if isinstance(raw, dict):
+                state = raw
+    return sidebars, state
+
+
+def convert_restored_sidebars(
+    entries: Sequence[dict[str, object]],
+) -> None:
+    if not entries:
+        return
+    panes = list_resurrect_panes()
+    if not panes:
+        return
+    by_key = {
+        (pane["session_name"], pane["window_index"], pane["pane_index"]): pane
+        for pane in panes
+    }
+    by_window: dict[str, list[dict[str, str]]] = {}
+    for pane in panes:
+        by_window.setdefault(pane["window_id"], []).append(pane)
+
+    guarded_windows: set[str] = set()
+    for entry in entries:
+        key = (
+            str(entry.get("session", "")),
+            str(entry.get("window", "")),
+            str(entry.get("pane", "")),
+        )
+        target = by_key.get(key)
+        if target is None or is_truthy(target["sidebar"]):
+            continue
+        window_panes = by_window.get(target["window_id"], [])
+        if any(is_truthy(pane["sidebar"]) for pane in window_panes):
+            continue
+        others = [
+            pane
+            for pane in window_panes
+            if pane["pane_id"] != target["pane_id"]
+        ]
+        return_pane: dict[str, str] | None = None
+        return_index = str(entry.get("return_pane", ""))
+        if return_index:
+            return_pane = next(
+                (
+                    pane
+                    for pane in others
+                    if pane["pane_index"] == return_index
+                ),
+                None,
+            )
+        if return_pane is None:
+            return_pane = next(
+                (pane for pane in others if pane["pane_active"] == "1"),
+                None,
+            )
+        if return_pane is None and others:
+            return_pane = others[0]
+        cwd = (
+            target["pane_current_path"]
+            or os.environ.get("HOME")
+            or str(Path.home())
+        )
+        respawn = tmux(
+            [
+                "respawn-pane",
+                "-k",
+                "-t",
+                target["pane_id"],
+                "-c",
+                cwd,
+                sidebar_pane_command(),
+            ]
+        )
+        if respawn.returncode != 0:
+            continue
+        tmux(
+            [
+                "set-option",
+                "-p",
+                "-t",
+                target["pane_id"],
+                "@yas_sidebar",
+                "1",
+            ]
+        )
+        if return_pane is not None:
+            tmux(
+                [
+                    "set-option",
+                    "-p",
+                    "-t",
+                    target["pane_id"],
+                    "@yas_return_pane",
+                    return_pane["pane_id"],
+                ]
+            )
+        client = str(entry.get("client", "")).strip()
+        if client:
+            tmux(
+                [
+                    "set-option",
+                    "-p",
+                    "-t",
+                    target["pane_id"],
+                    "@yas_client",
+                    client,
+                ]
+            )
+        target["sidebar"] = "1"
+        if (
+            target["window_id"] not in guarded_windows
+            and is_truthy(target["automatic_rename"])
+        ):
+            install_rename_guard(
+                target["window_id"], target["pane_id"]
+            )
+            guarded_windows.add(target["window_id"])
+
+
+def restore_resurrect_state(cfg: Config) -> None:
+    state_file = resurrect_last_file()
+    if state_file is None:
+        return
+    entries, state = read_resurrect_metadata(state_file)
+    closed: bool | None = None
+    if state is not None and "closed" in state:
+        closed = bool(state.get("closed"))
+        set_global_closed(closed)
+    if closed:
+        close_all_sidebars()
+        return
+    convert_restored_sidebars(entries)
+
+
+def run_stored_resurrect_hook(kind: str, args: Sequence[str]) -> None:
+    option = "@yas-resurrect-user-hook-" + kind
+    result = tmux(["show-options", "-gqv", option])
+    if result.returncode != 0:
+        return
+    hook = result.stdout.rstrip("\n")
+    if not hook.strip():
+        return
+    command = hook
+    if args:
+        command += " " + " ".join(shlex.quote(arg) for arg in args)
+    try:
+        subprocess.run(["bash", "-c", command, "_", *args])
+    except OSError:
+        pass
+
+
+def cmd_resurrect_hook(
+    cfg: Config, kind: str, args: Sequence[str]
+) -> int:
+    if kind == "post-save-layout":
+        run_stored_resurrect_hook(kind, args)
+        if args:
+            update_resurrect_state_file(args[0])
+        return 0
+    if kind == "pre-restore-all":
+        set_restoring(True)
+        run_stored_resurrect_hook(kind, args)
+        return 0
+    if kind == "post-restore-all":
+        try:
+            restore_resurrect_state(cfg)
+        finally:
+            set_restoring(False)
+        if cfg.auto and not global_closed():
+            cmd_ensure_all(cfg)
+        run_stored_resurrect_hook(kind, args)
+        return 0
     return 0
 
 
@@ -1573,19 +1922,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         "command",
         nargs="?",
         default="ui",
-        choices=("ui", "toggle", "ensure", "ensure-all", "close-all"),
+        choices=(
+            "ui",
+            "toggle",
+            "ensure",
+            "ensure-all",
+            "close-all",
+            "resurrect-hook",
+        ),
     )
-    parser.add_argument("target", nargs="?")
+    parser.add_argument("target", nargs="*")
     args = parser.parse_args(argv)
     cfg = Config.load()
     if args.command == "toggle":
         return cmd_toggle(cfg)
     if args.command == "ensure":
-        return cmd_ensure(cfg, args.target or "")
+        return cmd_ensure(cfg, args.target[0] if args.target else "")
     if args.command == "ensure-all":
         return cmd_ensure_all(cfg)
     if args.command == "close-all":
         return cmd_close_all(cfg)
+    if args.command == "resurrect-hook":
+        kind = args.target[0] if args.target else ""
+        return cmd_resurrect_hook(cfg, kind, args.target[1:])
     return cmd_ui(cfg)
 
 

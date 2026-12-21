@@ -52,3 +52,27 @@ if [ "$auto_enabled" = 1 ]; then
   # Ensure existing windows in attached sessions get a sidebar after a reload.
   tmux run-shell -b "${quoted_sidebar} ensure-all"
 fi
+
+# tmux-resurrect integration: remember sidebar panes in the saved layout and
+# turn restored sidebar panes back into live sidebars. Any existing
+# resurrect hook is preserved and chained by the hook script.
+resurrect_script="$CURRENT_DIR/scripts/resurrect.sh"
+quoted_resurrect="$(printf '%q' "$resurrect_script")"
+
+for kind in post-save-layout pre-restore-all post-restore-all; do
+  hook_option="@resurrect-hook-$kind"
+  user_hook_option="@yas-resurrect-user-hook-$kind"
+  current_hook="$(tmux show-option -gqv "$hook_option" 2>/dev/null || true)"
+  case "$current_hook" in
+    *"scripts/resurrect.sh"*"$kind"*)
+      ;;
+    *)
+      if [ -n "$current_hook" ]; then
+        tmux set-option -g "$user_hook_option" "$current_hook"
+      else
+        tmux set-option -gu "$user_hook_option" 2>/dev/null || true
+      fi
+      ;;
+  esac
+  tmux set-option -g "$hook_option" "${quoted_resurrect} ${kind}"
+done
