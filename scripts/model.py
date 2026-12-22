@@ -38,6 +38,8 @@ PANE_FIELDS = (
     "@yas_agent",
     "@yas_status",
     "@yas_pane_name",
+    "@yas_session",
+    "pane_title",
 )
 
 # ---------------------------------------------------------------------------
@@ -173,6 +175,9 @@ class Pane:
     window_zoomed: bool
     detected_agent: str = ""
     pane_name: str = ""
+    session_opt: str = ""
+    pane_title: str = ""
+    opened_age: int | None = None
 
 
 def parse_panes_output(output: str) -> list[Pane]:
@@ -209,6 +214,8 @@ def parse_panes_output(output: str) -> list[Pane]:
                 window_flags=values["window_flags"].strip(),
                 window_zoomed=_flag(values["window_zoomed_flag"]),
                 pane_name=_safe(values.get("@yas_pane_name", "")).strip(),
+                session_opt=_safe(values.get("@yas_session", "")).strip(),
+                pane_title=_safe(values.get("pane_title", "")).strip(),
             )
         )
     return panes
@@ -251,20 +258,51 @@ class Proc:
     pid: int
     ppid: int
     args: str
+    age: int | None = None
+
+
+def parse_etime(value: str) -> int | None:
+    """Parse a `ps etime` duration (`[[DD-]hh:]mm:ss`) into seconds."""
+    value = value.strip()
+    if not value:
+        return None
+    days = 0
+    if "-" in value:
+        day_part, value = value.split("-", 1)
+        try:
+            days = int(day_part)
+        except ValueError:
+            return None
+    parts = value.split(":")
+    try:
+        numbers = [int(part) for part in parts]
+    except ValueError:
+        return None
+    if len(numbers) == 2:
+        hours = 0
+        minutes, seconds = numbers
+    elif len(numbers) == 3:
+        hours, minutes, seconds = numbers
+    else:
+        return None
+    if days < 0 or hours < 0 or minutes < 0 or seconds < 0:
+        return None
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
 
 
 def parse_process_table(output: str) -> dict[int, Proc]:
-    """Parse `ps -axo pid=,ppid=,args=` output."""
+    """Parse `ps -axo pid=,ppid=,etime=,args=` output."""
     procs: dict[int, Proc] = {}
     for line in output.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) < 2:
+        parts = line.split(None, 3)
+        if len(parts) < 3:
             continue
-        args = parts[2] if len(parts) > 2 else ""
+        age = parse_etime(parts[2])
+        args = parts[3] if len(parts) > 3 else ""
         pid = _int(parts[0])
         ppid = _int(parts[1])
         if pid > 0:
-            procs[pid] = Proc(pid=pid, ppid=ppid, args=args)
+            procs[pid] = Proc(pid=pid, ppid=ppid, args=args, age=age)
     return procs
 
 
@@ -354,6 +392,17 @@ def detect_agents(
         pane.detected_agent = detected
 
 
+def assign_pane_ages(
+    panes: Sequence[Pane],
+    procs: dict[int, Proc] | None = None,
+) -> None:
+    """Fill Pane.opened_age from each pane's root process elapsed time."""
+    procs = procs or {}
+    for pane in panes:
+        proc = procs.get(pane.pid) if pane.pid else None
+        pane.opened_age = proc.age if proc is not None else None
+
+
 # ---------------------------------------------------------------------------
 # Statuses and badges
 # ---------------------------------------------------------------------------
@@ -416,6 +465,35 @@ def pane_badge(pane: Pane) -> Badge | None:
         return None
     label = agent if agent else status
     return Badge(glyph=STATUS_GLYPHS[status], label=label, status=status)
+
+
+def session_name_from_pane_title(title: str) -> str:
+    """Strip common agent prefixes such as `OC | ` or `π > ` from a title."""
+    title = _safe(title).strip()
+    if not title:
+        return ""
+    for separator in (" | ", " > ", " › ", " » "):
+        if separator not in title:
+            continue
+        head, tail = title.rsplit(separator, 1)
+        tail = tail.strip()
+        if tail and display_width(head.strip()) <= 4:
+            return tail
+        break
+    return title
+
+
+def pane_session_name(pane: Pane) -> str:
+    """Explicit @yas_session, or an agent's terminal title as a fallback."""
+    if pane.session_opt:
+        return pane.session_opt
+    badge = pane_badge(pane)
+    if badge is None:
+        return ""
+    title = session_name_from_pane_title(pane.pane_title)
+    if not title or title in (pane.command, badge.label):
+        return ""
+    return title
 
 
 def visible_panes(window: "Window") -> list[Pane]:
@@ -562,11 +640,13 @@ class Row:
     context: str = ""
     context_only: bool = False
     branch: str = ""
+    agent_session: str = ""
 
 
 def is_selectable(row: Row) -> bool:
     return (
-        row.kind not in ("heading", "spacer", "placeholder", "branch")
+        row.kind
+        not in ("heading", "spacer", "placeholder", "branch", "session_name")
         and not row.context_only
     )
 
@@ -599,10 +679,16 @@ def row_search_text(row: Row) -> str:
         parts.append(row.index)
     if row.kind == "pinned":
         parts.append(row.context)
+    if row.kind in ("window", "pinned", "pane", "agent") and row.agent_session:
+        parts.append(row.agent_session)
     if row.kind == "session" and row.branch:
         parts.append(row.branch)
     if row.kind == "pane" and row.badge is not None:
         parts.append(row.badge.label)
+    if row.kind == "agent":
+        if row.badge is not None:
+            parts.append(row.badge.label)
+        parts.append(row.context)
     return " ".join(part for part in parts if part)
 
 
@@ -634,7 +720,24 @@ def filter_rows(rows: Sequence[Row], query: str) -> list[Row]:
             parent_index = key_index.get(f"s:{row.session_id}")
             if parent_index is not None and parent_index in kept:
                 out.append(replace(row, context_only=True))
+        elif row.kind == "session_name":
+            if row.key.startswith("sna:") and row.pane_id:
+                parent_key = f"a:{row.pane_id}"
+            elif row.pane_id:
+                parent_key = f"p:{row.pane_id}"
+            else:
+                parent_key = f"pin:{row.window_id}"
+            parent_index = key_index.get(parent_key)
+            if parent_index is not None and parent_index in kept:
+                out.append(replace(row, context_only=True))
     return out
+
+
+def bump_pane_order(order: Sequence[str], pane_id: str) -> list[str]:
+    """Move pane_id to the front of the recency order."""
+    if not pane_id:
+        return list(order)
+    return [pane_id] + [pid for pid in order if pid != pane_id]
 
 
 def reorder_pinned_ids(
@@ -714,6 +817,7 @@ def build_rows(
     home: str | None = None,
     pinned_ids: Sequence[str] = (),
     session_branches: Mapping[str, str] | None = None,
+    pane_order: Sequence[str] = (),
 ) -> list[Row]:
     focused_pane_id: str | None = None
     if own_window_id:
@@ -733,6 +837,10 @@ def build_rows(
         window = snapshot.windows.get(window_id)
         if window is None or not visible_panes(window):
             continue
+        active_pane = active_pane_for_window(window)
+        pinned_session = (
+            pane_session_name(active_pane) if active_pane is not None else ""
+        )
         pinned_rows.append(
             Row(
                 kind="pinned",
@@ -747,8 +855,22 @@ def build_rows(
                 zoomed=window.zoomed,
                 bell="!" in window.flags,
                 context=session_names.get(window.session_id, ""),
+                agent_session=pinned_session,
             )
         )
+        if pinned_session:
+            pinned_rows.append(
+                Row(
+                    kind="session_name",
+                    key=f"snw:{window.id}",
+                    session_id=window.session_id,
+                    window_id=window.id,
+                    pane_id=None,
+                    depth=2,
+                    index="",
+                    title=pinned_session,
+                )
+            )
     rows.append(
         Row(
             kind="heading",
@@ -859,11 +981,11 @@ def build_rows(
             )
             if not window_expanded:
                 continue
-            active_pane = active_pane_for_window(window)
             for pane in visible:
                 pane_title = pane_display_title(pane)
                 if pane.dead:
                     pane_title = f"{pane_title} (dead)"
+                pane_session = pane_session_name(pane)
                 rows.append(
                     Row(
                         kind="pane",
@@ -880,8 +1002,113 @@ def build_rows(
                         ),
                         badge=pane_badge(pane),
                         dead=pane.dead,
+                        agent_session=pane_session,
                     )
                 )
+                if pane_session:
+                    rows.append(
+                        Row(
+                            kind="session_name",
+                            key=f"sn:{pane.id}",
+                            session_id=session.id,
+                            window_id=window.id,
+                            pane_id=pane.id,
+                            depth=3,
+                            index="",
+                            title=pane_session,
+                        )
+                    )
+
+    rows.append(
+        Row(
+            kind="spacer",
+            key="spacer:agents",
+            session_id="",
+            window_id=None,
+            pane_id=None,
+            depth=0,
+            index="",
+            title="",
+        )
+    )
+    rows.append(
+        Row(
+            kind="heading",
+            key="heading:agents",
+            session_id="",
+            window_id=None,
+            pane_id=None,
+            depth=0,
+            index="",
+            title="agents",
+        )
+    )
+    agent_entries: list[tuple[Pane, Badge]] = []
+    for pane in snapshot.panes.values():
+        if pane.sidebar:
+            continue
+        badge = pane_badge(pane)
+        if badge is not None:
+            agent_entries.append((pane, badge))
+
+    order_index = {pane_id: index for index, pane_id in enumerate(pane_order)}
+
+    def agent_sort_key(entry: tuple[Pane, Badge]) -> tuple[int, int, int, str]:
+        pane = entry[0]
+        pane_number = _int(pane.id.lstrip("%"))
+        rank = order_index.get(pane.id)
+        if rank is not None:
+            return (0, rank, -pane_number, pane.id)
+        if pane.opened_age is None:
+            return (2, 0, -pane_number, pane.id)
+        return (1, pane.opened_age, -pane_number, pane.id)
+
+    agent_entries.sort(key=agent_sort_key)
+    if agent_entries:
+        for pane, badge in agent_entries:
+            agent_session = pane_session_name(pane)
+            rows.append(
+                Row(
+                    kind="agent",
+                    key=f"a:{pane.id}",
+                    session_id=pane.session_id,
+                    window_id=pane.window_id,
+                    pane_id=pane.id,
+                    depth=0,
+                    index=str(pane.window_index),
+                    title="",
+                    active=focused_pane_id is not None and pane.id == focused_pane_id,
+                    badge=badge,
+                    context=pane.session_name,
+                    agent_session=agent_session,
+                )
+            )
+            if agent_session:
+                rows.append(
+                    Row(
+                        kind="session_name",
+                        key=f"sna:{pane.id}",
+                        session_id=pane.session_id,
+                        window_id=pane.window_id,
+                        pane_id=pane.id,
+                        depth=1,
+                        index="",
+                        title=agent_session,
+                    )
+                )
+    else:
+        rows.append(
+            Row(
+                kind="placeholder",
+                key="placeholder:agents",
+                session_id="",
+                window_id=None,
+                pane_id=None,
+                depth=0,
+                index="",
+                title="None",
+            )
+        )
     return rows
 
 
@@ -976,20 +1203,20 @@ def _window_indicators(row: Row) -> list[Segment]:
     return right
 
 
-def compose_row(row: Row, width: int, home: str | None = None) -> list[Segment]:
-    if width <= 0:
-        return []
+def _row_parts(row: Row) -> tuple[list[Segment], list[Segment]]:
     title = _safe(row.title)
     if row.kind == "spacer":
-        return layout_segments([], [], width)
+        return [], []
     if row.kind in ("heading", "placeholder"):
-        return layout_segments([(title, "muted")], [], width)
+        return [(title, "muted")], []
     if row.kind == "branch":
         if not title:
-            return layout_segments([], [], width)
-        return layout_segments(
-            [("  ", "normal"), ("⎇ ", "muted"), (title, "muted")], [], width
-        )
+            return [], []
+        return [("⎇ ", "muted"), (title, "muted")], []
+    if row.kind == "session_name":
+        if not title:
+            return [], []
+        return [("  " * row.depth, "normal"), (title, "muted")], []
     right: list[Segment] = []
     if row.kind == "session":
         glyph = "▾" if row.expanded else ("▸" if row.expandable else " ")
@@ -1013,9 +1240,13 @@ def compose_row(row: Row, width: int, home: str | None = None) -> list[Segment]:
                 else ("accent" if row.active else "normal"),
             ),
         ]
-        if row.context:
-            left.extend([("  ", "normal"), (_safe(row.context), "muted")])
         right = _window_indicators(row)
+        if row.context:
+            context = [(_safe(row.context), "muted")]
+            if right:
+                right = right + [("  ", "normal")] + context
+            else:
+                right = context
     elif row.kind == "window":
         left = [
             ("  " * row.depth, "normal"),
@@ -1030,6 +1261,20 @@ def compose_row(row: Row, width: int, home: str | None = None) -> list[Segment]:
             ),
         ]
         right = _window_indicators(row)
+    elif row.kind == "agent":
+        if row.badge is not None:
+            left = [
+                (row.badge.glyph, row.badge.status),
+                (" ", "normal"),
+                (
+                    _safe(row.badge.label),
+                    "accent" if row.active else "bold",
+                ),
+            ]
+        else:
+            left = []
+        if row.context:
+            right = [(_safe(row.context), "muted")]
     else:  # pane
         title_style = (
             "muted"
@@ -1044,7 +1289,104 @@ def compose_row(row: Row, width: int, home: str | None = None) -> list[Segment]:
         ]
         if row.badge is not None:
             right = badge_segments(row.badge, row.badge_count)
+    return left, right
+
+
+def compose_row(row: Row, width: int, home: str | None = None) -> list[Segment]:
+    if width <= 0:
+        return []
+    left, right = _row_parts(row)
+    if row.kind == "branch":
+        segs = [(text, style) for text, style in left if text]
+        if segs_width(segs) > width:
+            segs = truncate_segments(segs, width)
+        total = segs_width(segs)
+        out: list[Segment] = []
+        if total < width:
+            out.append((" " * (width - total), "normal"))
+        out.extend(segs)
+        return out
     return layout_segments(left, right, width)
+
+
+def shift_segments(
+    segments: Sequence[Segment], offset: int, max_width: int
+) -> list[Segment]:
+    """Drop `offset` cells from the left and clip to max_width."""
+    if max_width <= 0:
+        return []
+    out: list[Segment] = []
+    used = 0
+    remaining_offset = max(0, offset)
+    for text, style in segments:
+        if not text:
+            continue
+        if remaining_offset > 0:
+            consumed = 0
+            index = 0
+            while index < len(text) and consumed < remaining_offset:
+                consumed += char_width(text[index])
+                index += 1
+            remaining_offset = max(0, remaining_offset - consumed)
+            text = text[index:]
+        if not text:
+            continue
+        room = max_width - used
+        if room <= 0:
+            break
+        piece = clip_text(text, room)
+        if piece:
+            out.append((piece, style))
+            used += display_width(piece)
+        if display_width(text) > room:
+            break
+    return out
+
+
+def row_scroll_extent(
+    row: Row, width: int, home: str | None = None
+) -> int:
+    """Maximum useful horizontal scroll offset for a row."""
+    if width <= 0:
+        return 0
+    left, right = _row_parts(row)
+    left_width = segs_width(left)
+    right_width = segs_width(right)
+    if right and width - right_width >= 4:
+        budget = width - right_width - 1
+    else:
+        budget = width
+    return max(0, left_width - budget)
+
+
+def compose_row_scrolled(
+    row: Row,
+    width: int,
+    scroll: int,
+    home: str | None = None,
+) -> list[Segment]:
+    """Render a row with its left content scrolled by `scroll` cells."""
+    if width <= 0:
+        return []
+    if scroll <= 0:
+        return compose_row(row, width, home)
+    left, right = _row_parts(row)
+    right_width = segs_width(right)
+    if right and width - right_width >= 4:
+        left_budget = width - right_width - 1
+        left_view = shift_segments(left, scroll, left_budget)
+        left_width = segs_width(left_view)
+        out = list(left_view)
+        pad = width - left_width - right_width
+        if pad > 0:
+            out.append((" " * pad, "normal"))
+        out.extend(right)
+        return out
+    left_view = shift_segments(left, scroll, width)
+    left_width = segs_width(left_view)
+    if left_width < width:
+        left_view = list(left_view) + [(" " * (width - left_width), "normal")]
+    return left_view
 
 
 def compose_header(

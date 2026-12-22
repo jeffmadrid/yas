@@ -8,16 +8,22 @@ A persistent workspace sidebar for tmux: sessions, windows, panes, and live codi
 ◆ dev             ~/dev/yas
 ───────────────────────────
 pinned
-★ 0 editor  dev
-★ 0 omp  work
+★ 0 editor              dev
+★ 0 omp                 work
 
 sessions
 ▾ dev                    2w
+                     ⎇ main
   ▾ 0 editor
     ● zsh
   ▾ 1 agents
       claude       ◆ claude
+      Fixing failing tests
 ▸ work                   1w
+
+agents
+● claude                          dev
+  Fixing failing tests
 
 …
 
@@ -26,12 +32,15 @@ j/k ⏎ p pin h/l fold q hide
 
 - Full-height sidebar pane on the left or right.
 - Optional persistent mode (`@yas-auto on`): every window in every session gets its own sidebar automatically while open, including newly created windows. `q` closes all sidebars everywhere; `prefix + b` toggles all of them open or closed together.
-- Tree of sessions → windows → panes: one focus marker (`●`) on the focused pane, zoom/bell flags, pane command. The header shows the tmux session name and focused pane's directory. Below each session row, an indented muted line shows the git branch of its active window's active pane (`⎇ branch`); long names truncate at the sidebar edge without crowding the session title or window count, and non-repo sessions omit the line. Branch lines are not selectable and are skipped by keyboard/mouse navigation.
-- Pinned windows live under a `pinned` heading at the top, above the `sessions` heading and full tree. When nothing is pinned, the section shows a muted `None`. Press `p` to pin/unpin the selected window (or the selected session's active window), or double-click a pane, window, or pinned row; `Enter` on a pinned row switches to that window/session. While a pinned row is selected, `J`/`K` reorder it among the pinned rows. Pins are shared across sidebars via `@yas-pinned`.
+- Tree of sessions → windows → panes: one focus marker (`●`) on the focused pane, zoom/bell flags, pane command. The header shows the tmux session name and focused pane's directory. Below each session row, a muted line right-aligned to the sidebar edge shows the git branch of its active window's active pane (`⎇ branch`); long names truncate with `…` and remain hover-scrollable, and non-repo sessions omit the line. Branch lines are not selectable and are skipped by keyboard/mouse navigation.
+- Hovering the mouse over a truncated row scrolls its text horizontally once so the full label can be read, while right-aligned indicators and session context stay in place. Moving to another row or pressing a key resets it.
+- Agent session names appear as an indented muted line directly below the pane row (or below a pinned window for its active pane) when the pane has `@yas_session` set. Session name lines are not selectable and are skipped by keyboard/mouse navigation, but can be found with `/`.
+- Pinned windows live under a `pinned` heading at the top, above the `sessions` heading and full tree. Each pinned row right-aligns its session-name context (after any bell/zoom indicators) at the sidebar edge. When nothing is pinned, the section shows a muted `None`. Press `p` to pin/unpin the selected window (or the selected session's active window), or double-click a pane, window, or pinned row; `Enter` on a pinned row switches to that window/session. While a pinned row is selected, `J`/`K` reorder it among the pinned rows. Pins are shared across sidebars via `@yas-pinned`.
+- Below the sessions tree, an `agents` section lists every pane with an agent badge: status glyph, agent label, and the tmux session name as context, with the agent session name on an indented muted line beneath the row when set. Rows are ordered by most recently visited pane: focusing or opening a pane moves it to the top, and untouched panes fall back to pane root process start time. Order is shared across sidebars via `@yas-agent-order`. Rows are selectable and behave like pane rows for navigation and actions; `Enter` jumps to the pane. When there are no agents, the section shows a muted `None`.
 - Mutations act on the selected row: a session row on its session, a window or pinned row on its window, and a pane row on its pane. `x` asks for `y/N` confirmation in the footer; `X` skips it. `R` edits the name inline: sessions use tmux session names, windows use tmux window names, and panes store a custom `@yas_pane_name` pane option (clearing the name restores the running-command display). Killing a session’s last window also kills that session, and killing the window/session containing the sidebar closes it.
 - `n` creates a new window at the end of the selected row’s session, using that context’s directory; `N` creates a detached session. Both use tmux’s normal naming, appear in the sidebar immediately, and leave focus in the sidebar so you can rename them right away; press `Enter` to navigate to them.
 - `m` starts move mode from a pane, window, or pinned row. Navigate to a target and press `Enter`: a session row moves the source window to the end of that session, while a window or pinned row swaps the two windows. `Esc` cancels. Window IDs are preserved, so pins survive moves and swaps.
-- `/` opens a live fuzzy filter over the whole snapshot, regardless of folded state. Each whitespace-separated term must match as a case-insensitive subsequence of what a row displays (titles, window index, pinned session context, and pane agent badge). Matching rows stay selectable; nonmatching ancestors appear dimmed as context. Arrow keys move through matches, `Enter` jumps to the match and closes the filter, and `Esc` restores the previous selection and scroll. While filtering, letters are query text rather than shortcuts.
+- `/` opens a live fuzzy filter over the whole snapshot, regardless of folded state. Each whitespace-separated term must match as a case-insensitive subsequence of what a row displays (agent session names, window index, pinned session context, and pane agent badge). Matching rows stay selectable; nonmatching ancestors appear dimmed as context. Arrow keys move through matches, `Enter` jumps to the match and closes the filter, and `Esc` restores the previous selection and scroll. While filtering, letters are query text rather than shortcuts.
 - Live refresh and agent badges: auto-detected from the pane process tree, or set explicitly via pane options.
 - Keyboard and mouse navigation. Jumping to a window or session keeps each window's sidebar in place in persistent mode, or moves the rail with you in manual mode.
 - Pure standard library: tmux, Python 3, and curses. No daemon, no dependencies.
@@ -76,15 +85,15 @@ The key binding is created when the plugin loads; reload tmux config after chang
 | `j` / `↓`, `k` / `↑` | Move selection |
 | `PgDn`, `PgUp` | Move by one page |
 | `g` / `Home`, `G` / `End` | First / last selectable row |
-| `Enter` | Jump to the selected session, window, pinned window, or pane |
+| `Enter` | Jump to the selected session, window, pinned window, pane, or agent |
 | `h` / `←` | Collapse the row; or move to its parent |
 | `l` / `→` | Expand the row; or move to its first child |
 | `Space` | Fold / unfold the selected session or window |
 | `p` | Pin / unpin the selected window (or its session's active window) |
 | `J` / `K` | Move the selected pinned row down / up |
 | `R` | Rename the selected session, window, or pane inline (`Enter` saves, `Esc` cancels) |
-| `x` | Kill the selected session, window, or pane after `y/N` confirmation |
-| `X` | Kill the selected session, window, or pane without confirmation |
+| `x` | Kill the selected session, window, pane, or agent's pane after `y/N` confirmation |
+| `X` | Kill the selected session, window, pane, or agent's pane without confirmation |
 | `n` | Create a window in the selected row’s session |
 | `N` | Create a session |
 | `m` | Move a window to a session, or swap it with another window |
@@ -125,6 +134,7 @@ Set these in `~/.tmux.conf` before the plugin line (or with `tmux set -g`):
 | `@yas-agents` | empty | Comma-separated extra executable/script names to treat as agents. |
 | `@yas-auto` | `off` | `on` keeps a sidebar in every window of every session automatically while open (persistent mode). Reload tmux config after changing. |
 | `@yas-pinned` | empty | Comma-separated window IDs shown in the pinned section; managed by `p`. Stale IDs are pruned automatically. |
+| `@yas-agent-order` | empty | Comma-separated pane IDs in most-recently-visited-first order, managed automatically for the agents section. Stale IDs are pruned automatically. |
 
 Example:
 
@@ -148,7 +158,7 @@ Each poll inspects the process tree rooted at the pane's PID (`ps`) and matches 
 
 `claude`, `codex`, `aider`, `gemini`, `opencode`, `omp`, `cursor-agent`, `cursor`, `amp`, `goose`, `crush`, `droid`, `qwen`, `copilot`, `cline`, `hermes`, `openclaw`, `codebuff`, `continue`, `roo`, plus anything in `@yas-agents`.
 
-Node/Python/shell interpreter wrappers are handled (for example `node /usr/local/bin/claude` or `python3 /usr/local/bin/aider`); unrelated arguments such as `rg claude` do not count. Agent badges are shown only on pane rows, not rolled up onto session, window, or pinned rows.
+Node/Python/shell interpreter wrappers are handled (for example `node /usr/local/bin/claude` or `python3 /usr/local/bin/aider`); unrelated arguments such as `rg claude` do not count. Agent badges are shown on pane rows and in the agents section, not rolled up onto session, window, or pinned rows.
 
 Auto-detection only supplies the `running` badge (`◆`). To show `working`, `waiting`, `done`, `error`, or `idle`, the agent needs hooks or a wrapper that calls `yas-status` (or set the pane options directly).
 
@@ -181,6 +191,24 @@ Manual tmux commands:
 set -p @yas_agent claude
 set -p @yas_status waiting
 ```
+
+### Agent session name
+
+Set the agent's session name (for example its conversation or task name) via the `@yas_session` pane option. Use the helper (targets `$TMUX_PANE`) or set the option directly:
+
+```bash
+~/.tmux/plugins/yas/scripts/yas-session "Fix failing tests"
+~/.tmux/plugins/yas/scripts/yas-session clear
+```
+
+```tmux
+set -p @yas_session "Fix failing tests"
+set -pu -t %1 @yas_session
+```
+
+If `@yas_session` is unset, agent panes fall back to tmux's `pane_title` (their terminal title), stripping common agent prefixes such as `OC | ` and `π > `. Non-agent panes ignore pane titles.
+
+The session name appears as an indented line below its pane row in the sessions tree, below its pinned window when that pane is the window's active pane, and below its row in the agents section. The agents section lists all agent panes ordered by most recently opened pane, using each pane root process's start time from `ps`.
 
 ### Claude Code hook example
 
@@ -232,7 +260,8 @@ Hooks inherit `TMUX_PANE` when Claude Code runs inside the tmux pane. Adjust the
 - `scripts/gitbranch.py` — asynchronous git branch lookup and background poller used for session rows.
 - `scripts/resurrect.sh` — launcher for tmux-resurrect hook commands.
 - `scripts/yas-status` — helper for setting per-pane agent/status options.
-- `tests/test_model.py` — standard-library unit tests for fuzzy filtering, pinned reordering, pane names, session branches, and prompt scrolling (`python3 -m unittest discover -s tests`).
+- `scripts/yas-session` — helper for setting or clearing per-pane agent session names.
+- `tests/test_model.py` — standard-library unit tests for fuzzy filtering, pinned reordering, pane names, session branches, agent session names, agents ordering, process times, and prompt scrolling (`python3 -m unittest discover -s tests`).
 - `tests/test_gitbranch.py` — unit tests for branch lookup, timeouts, and polling cache behavior.
 
 Each running sidebar runs one `tmux list-panes`, one `show-options` read for `@yas-pinned`, and one `ps` per refresh interval. Sidebars in the active window also run a lightweight `display-message` focus probe every ~200ms. Git branches for all session rows are resolved off the UI thread by a daemon worker that polls each unique session directory on `@yas-branch-refresh`, using HEAD-only git commands with a timeout; results are cached per directory and never block drawing. In persistent mode each window has its own sidebar process, so memory/CPU scales with the number of open windows and branch polling scales with sidebars × unique session directories.

@@ -36,6 +36,19 @@ MIN_MAIN_WIDTH = 20
 
 TRUTHY = ("1", "on", "true", "yes")
 
+HOVER_START_DELAY = 0.7
+HOVER_SCROLL_INTERVAL = 0.16
+HOVER_END_DELAY = 1.2
+MOUSE_MOTION_ON = b"\x1b[?1003h"
+MOUSE_MOTION_OFF = b"\x1b[?1003l"
+
+
+def write_terminal(data: bytes) -> None:
+    try:
+        os.write(sys.stdout.fileno(), data)
+    except (OSError, ValueError, AttributeError):
+        pass
+
 
 class TmuxError(RuntimeError):
     pass
@@ -195,8 +208,8 @@ def list_panes_for_window(window_id: str) -> list[tuple[str, str, str, str, str]
 
 def fetch_process_table() -> dict[int, model.Proc]:
     for args in (
-        ["ps", "-axo", "pid=,ppid=,args="],
-        ["ps", "-eo", "pid=,ppid=,args="],
+        ["ps", "-axo", "pid=,ppid=,etime=,args="],
+        ["ps", "-eo", "pid=,ppid=,etime=,args="],
     ):
         try:
             result = subprocess.run(args, capture_output=True, text=True)
@@ -213,6 +226,7 @@ def fetch_snapshot(cfg: Config) -> model.Snapshot:
     panes = model.parse_panes_output(output)
     procs = fetch_process_table()
     model.detect_agents(panes, procs, cfg.extra_agents)
+    model.assign_pane_ages(panes, procs)
     return model.build_snapshot(panes)
 
 
@@ -614,6 +628,37 @@ def write_pinned_ids(ids: Sequence[str]) -> None:
         tmux(["set-option", "-g", PINNED_OPTION, ",".join(clean)])
     else:
         tmux(["set-option", "-gu", PINNED_OPTION])
+
+
+AGENT_ORDER_OPTION = "@yas-agent-order"
+
+
+def read_agent_order() -> list[str]:
+    result = tmux(["show-options", "-gqv", AGENT_ORDER_OPTION])
+    if result.returncode != 0:
+        return []
+    ids: list[str] = []
+    seen: set[str] = set()
+    for part in result.stdout.split(","):
+        pane_id = part.strip()
+        if pane_id.startswith("%") and pane_id not in seen:
+            seen.add(pane_id)
+            ids.append(pane_id)
+    return ids
+
+
+def write_agent_order(ids: Sequence[str]) -> None:
+    clean: list[str] = []
+    seen: set[str] = set()
+    for pane_id in ids:
+        pane_id = str(pane_id).strip()
+        if pane_id.startswith("%") and pane_id not in seen:
+            seen.add(pane_id)
+            clean.append(pane_id)
+    if clean:
+        tmux(["set-option", "-g", AGENT_ORDER_OPTION, ",".join(clean)])
+    else:
+        tmux(["set-option", "-gu", AGENT_ORDER_OPTION])
 
 
 def any_sidebar() -> bool:
@@ -1214,6 +1259,10 @@ class SidebarApp:
         self.known_sessions: set[str] = set()
         self.known_windows: set[str] = set()
         self.pinned: list[str] = []
+        self.agent_order: list[str] = []
+        self.known_active_panes: dict[str, str] = {}
+        self.known_focused_panes: dict[str, str] = {}
+        self.activity_initialized = False
         self.initialized = False
         self.selected_key: str | None = None
         self.selected_index = 0
@@ -1228,6 +1277,10 @@ class SidebarApp:
         self.use_color = False
         self.last_click_time = 0.0
         self.last_click_row = -1
+        self.hover_key: str | None = None
+        self.hover_scroll = 0
+        self.hover_started = 0.0
+        self.hover_done = False
         self.mode = "normal"  # normal | confirm | rename | move | filter
         self.target: Target | None = None
         self.rename_text = ""
@@ -1256,10 +1309,12 @@ class SidebarApp:
             curses.mousemask(
                 curses.BUTTON1_CLICKED
                 | curses.BUTTON1_PRESSED
-                | curses.BUTTON1_DOUBLE_CLICKED,
+                | curses.BUTTON1_DOUBLE_CLICKED
+                | getattr(curses, "REPORT_MOUSE_POSITION", 0),
             )
         except (AttributeError, curses.error):
             pass
+        write_terminal(MOUSE_MOTION_ON)
         self.fetch_own_client()
 
     # -- setup ------------------------------------------------------------
@@ -1358,7 +1413,97 @@ class SidebarApp:
         self.branch_poller.set_targets(
             path for path in self.session_paths.values() if path
         )
+        self.update_agent_order_from_snapshot(snapshot)
         self.rebuild_rows()
+
+    def update_agent_order(
+        self,
+        bump_ids: Sequence[str],
+        valid_ids: set[str] | None = None,
+    ) -> None:
+        with window_lock("state"):
+            order = read_agent_order()
+            if valid_ids is not None:
+                valid = set(valid_ids) | set(bump_ids)
+                order = [pid for pid in order if pid in valid]
+            before = list(order)
+            for pane_id in bump_ids:
+                order = model.bump_pane_order(order, pane_id)
+            if order != before:
+                write_agent_order(order)
+        self.agent_order = order
+
+    def update_agent_order_from_snapshot(self, snapshot: model.Snapshot) -> None:
+        valid_ids = {
+            pane_id
+            for pane_id, pane in snapshot.panes.items()
+            if not pane.sidebar
+        }
+        active_by_window: dict[str, str] = {}
+        for window in snapshot.windows.values():
+            pane = model.active_pane_for_window(window)
+            if pane is not None and not pane.sidebar:
+                active_by_window[window.id] = pane.id
+        focused_by_session: dict[str, str] = {}
+        for session in snapshot.sessions:
+            if not session.attached:
+                continue
+            window = next((w for w in session.windows if w.active), None)
+            if window is None:
+                continue
+            pane = model.active_pane_for_window(window)
+            if pane is not None and not pane.sidebar:
+                focused_by_session[session.id] = pane.id
+
+        bumps: list[str] = []
+        if not self.activity_initialized:
+            own = snapshot.panes.get(self.own_pane)
+            own_session = own.session_id if own is not None else ""
+            for session_id in sorted(
+                focused_by_session, key=lambda sid: sid == own_session
+            ):
+                bumps.append(focused_by_session[session_id])
+            self.activity_initialized = True
+        else:
+            for window_id, pane_id in active_by_window.items():
+                if self.known_active_panes.get(window_id) != pane_id:
+                    bumps.append(pane_id)
+            for session_id, pane_id in focused_by_session.items():
+                if self.known_focused_panes.get(session_id) != pane_id:
+                    bumps.append(pane_id)
+
+        self.known_active_panes = active_by_window
+        self.known_focused_panes = focused_by_session
+
+        clean_bumps: list[str] = []
+        for pane_id in bumps:
+            if not pane_id or pane_id == self.own_pane:
+                continue
+            pane = snapshot.panes.get(pane_id)
+            if pane is None or pane.sidebar:
+                continue
+            if pane_id in clean_bumps:
+                clean_bumps.remove(pane_id)
+            clean_bumps.append(pane_id)
+        stale = any(pid not in valid_ids for pid in self.agent_order)
+        if clean_bumps or stale:
+            self.update_agent_order(clean_bumps, valid_ids)
+
+    def record_pane_visit(
+        self,
+        pane_id: str,
+        snapshot: model.Snapshot | None = None,
+    ) -> None:
+        snap = snapshot or self.snapshot
+        if snap is None:
+            return
+        pane = snap.panes.get(pane_id)
+        if pane is None or pane.sidebar:
+            return
+        valid_ids = {
+            pid for pid, p in snap.panes.items() if not p.sidebar
+        }
+        self.update_agent_order([pane_id], valid_ids)
 
     def refresh_focus(self) -> None:
         if not self.own_pane:
@@ -1408,6 +1553,7 @@ class SidebarApp:
                 home=self.home,
                 pinned_ids=self.pinned,
                 session_branches=session_branches,
+                pane_order=self.agent_order,
             )
             self.rows = model.filter_rows(base, self.filter_query)
             self.sync_filter_selection()
@@ -1421,6 +1567,7 @@ class SidebarApp:
             home=self.home,
             pinned_ids=self.pinned,
             session_branches=session_branches,
+            pane_order=self.agent_order,
         )
         self.sync_selection(default_window_id=own_window_id, default_session_id=own_session_id)
 
@@ -1688,6 +1835,7 @@ class SidebarApp:
                 self.error = result.stderr.strip() or "failed to select pane"
             else:
                 self.error = ""
+                self.record_pane_visit(target_pane.id, fresh)
                 self.last_refresh = 0.0
             return
 
@@ -1724,6 +1872,7 @@ class SidebarApp:
             self.error = select_pane.stderr.strip() or "failed to select pane"
         else:
             self.error = ""
+            self.record_pane_visit(target_pane.id, fresh)
         if self.cfg.auto:
             # Persistent mode: every window keeps its own sidebar. Leave this
             # window's sidebar in place and let the target window use its own.
@@ -1770,7 +1919,7 @@ class SidebarApp:
                 session_id=row.session_id,
                 window_id=row.window_id,
             )
-        if row.kind == "pane" and row.pane_id and row.window_id:
+        if row.kind in ("pane", "agent") and row.pane_id and row.window_id:
             return Target(
                 kind="pane",
                 session_id=row.session_id,
@@ -2232,6 +2381,8 @@ class SidebarApp:
     # -- input ------------------------------------------------------------
 
     def handle_key(self, ch: int) -> None:
+        if ch != curses.KEY_MOUSE:
+            self.reset_hover()
         if self.mode == "confirm":
             self.handle_confirm_key(ch)
             return
@@ -2301,46 +2452,120 @@ class SidebarApp:
         elif ch == curses.KEY_MOUSE:
             self.handle_mouse()
 
-    def handle_mouse(self) -> None:
-        try:
-            _, _mx, my, _, bstate = curses.getmouse()
-        except curses.error:
-            return
-        single = bool(bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED))
-        double = bool(bstate & curses.BUTTON1_DOUBLE_CLICKED)
-        if not (single or double):
-            return
+    def reset_hover(self) -> None:
+        self.hover_key = None
+        self.hover_scroll = 0
+        self.hover_started = 0.0
+        self.hover_done = False
+
+    def set_hover(self, key: str | None, restart_if_done: bool = False) -> None:
+        if key != self.hover_key:
+            self.hover_key = key
+            self.hover_scroll = 0
+            self.hover_started = time.monotonic() if key is not None else 0.0
+            self.hover_done = False
+        elif key is not None and restart_if_done and self.hover_done:
+            self.hover_scroll = 0
+            self.hover_started = time.monotonic()
+            self.hover_done = False
+
+    def hover_key_at_row(self, my: int) -> str | None:
         try:
             height, _ = self.stdscr.getmaxyx()
         except curses.error:
+            return None
+        footer = 1 if height >= 6 else 0
+        list_top = 2
+        list_bottom = height - footer
+        rows_view_height = max(0, list_bottom - list_top)
+        content_top = list_top
+        if self.error and rows_view_height > 0:
+            content_top += 1
+            rows_view_height -= 1
+        if rows_view_height <= 0:
+            return None
+        if not (content_top <= my < content_top + rows_view_height):
+            return None
+        index = self.scroll + (my - content_top)
+        if not (0 <= index < len(self.rows)):
+            return None
+        row = self.rows[index]
+        if row.kind == "spacer":
+            return None
+        return row.key
+
+    def update_hover_scroll(self, width: int) -> None:
+        if self.hover_key is None:
             return
+        row = next((r for r in self.rows if r.key == self.hover_key), None)
+        if row is None:
+            self.reset_hover()
+            return
+        extent = model.row_scroll_extent(row, width, self.home)
+        if extent <= 0 or self.hover_done:
+            self.hover_scroll = 0
+            return
+        elapsed = time.monotonic() - self.hover_started
+        if elapsed < HOVER_START_DELAY:
+            self.hover_scroll = 0
+            return
+        step_time = elapsed - HOVER_START_DELAY
+        scroll_time = extent * HOVER_SCROLL_INTERVAL
+        if step_time < scroll_time:
+            self.hover_scroll = int(step_time / HOVER_SCROLL_INTERVAL)
+        elif step_time < scroll_time + HOVER_END_DELAY:
+            self.hover_scroll = extent
+        else:
+            self.hover_scroll = 0
+            self.hover_done = True
+
+    def handle_mouse(self) -> bool:
+        try:
+            _, _mx, my, _, bstate = curses.getmouse()
+        except curses.error:
+            return False
+        single = bool(bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED))
+        double = bool(bstate & curses.BUTTON1_DOUBLE_CLICKED)
+        motion = bool(
+            bstate & getattr(curses, "REPORT_MOUSE_POSITION", 0)
+        ) and not (single or double)
+        if motion:
+            self.set_hover(self.hover_key_at_row(my), restart_if_done=True)
+            return True
+        if not (single or double):
+            return False
+        try:
+            height, _ = self.stdscr.getmaxyx()
+        except curses.error:
+            return False
         footer = 1 if height >= 6 else 0
         list_top = 2
         list_bottom = height - footer
         if not (list_top <= my < list_bottom):
-            return
+            return False
         index = self.scroll + (my - list_top)
         if not (0 <= index < len(self.rows)):
-            return
+            return False
         if not model.is_selectable(self.rows[index]):
-            return
+            return False
         row = self.rows[index]
         if double:
             self.select_index(index)
-            if row.kind in ("window", "pinned", "pane") and row.window_id:
+            if row.kind in ("window", "pinned", "pane", "agent") and row.window_id:
                 self.toggle_pin()
             else:
                 self.activate_selected()
             self.last_click_row = -1
             self.last_click_time = 0.0
-            return
+            return False
         now = time.monotonic()
         if index == self.last_click_row and now - self.last_click_time < 0.25:
-            return
+            return False
         self.last_click_row = index
         self.last_click_time = now
         self.select_index(index)
         self.activate_selected()
+        return False
 
     # -- drawing ----------------------------------------------------------
 
@@ -2385,6 +2610,7 @@ class SidebarApp:
         view_height = max(0, list_bottom - list_top)
         content_top = list_top
         rows_view_height = view_height
+        self.update_hover_scroll(width)
 
         if self.error and view_height > 0:
             self.draw_segments(
@@ -2412,9 +2638,13 @@ class SidebarApp:
                     row_index = self.scroll + offset
                     if row_index >= len(self.rows):
                         break
-                    segments = model.compose_row(
-                        self.rows[row_index], width, home=self.home
-                    )
+                    row = self.rows[row_index]
+                    if row.key == self.hover_key and self.hover_scroll > 0:
+                        segments = model.compose_row_scrolled(
+                            row, width, self.hover_scroll, home=self.home
+                        )
+                    else:
+                        segments = model.compose_row(row, width, home=self.home)
                     self.draw_segments(
                         content_top + offset,
                         segments,
@@ -2503,6 +2733,7 @@ class SidebarApp:
         try:
             self._run_loop()
         finally:
+            write_terminal(MOUSE_MOTION_OFF)
             self.branch_poller.close()
 
     def _run_loop(self) -> None:
@@ -2521,7 +2752,12 @@ class SidebarApp:
                 self.refresh_focus()
             self.draw()
             remaining = self.cfg.refresh - (time.monotonic() - self.last_refresh)
-            focus_cap = 200 if (self.focused or self.window_active) else 500
+            if self.hover_key is not None and not self.hover_done:
+                focus_cap = 80
+            elif self.focused or self.window_active:
+                focus_cap = 200
+            else:
+                focus_cap = 500
             timeout_ms = int(max(50, min(remaining * 1000, focus_cap)))
             self.stdscr.timeout(timeout_ms)
             try:
@@ -2532,10 +2768,14 @@ class SidebarApp:
             except curses.error:
                 continue
             if ch != -1:
-                if ch != curses.KEY_RESIZE:
+                if ch == curses.KEY_MOUSE:
+                    if not self.handle_mouse():
+                        self.focused = True
+                        self.window_active = True
+                elif ch != curses.KEY_RESIZE:
                     self.focused = True
                     self.window_active = True
-                self.handle_key(ch)
+                    self.handle_key(ch)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Set the yas agent session name for the current tmux pane.
+# Usage: yas-session <session name...> | yas-session clear
+set -u
+
+if [ "$#" -lt 1 ]; then
+  echo "usage: yas-session <session name...> | yas-session clear" >&2
+  exit 2
+fi
+
+pane="${TMUX_PANE:-}"
+if [ -z "$pane" ]; then
+  pane="$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)"
+fi
+if [ -z "$pane" ]; then
+  echo "yas-session: no tmux pane found (TMUX_PANE is not set)" >&2
+  exit 1
+fi
+
+if [ "$#" -eq 1 ] && [ "$1" = "clear" ]; then
+  tmux set-option -pu -t "$pane" @yas_session
+  exit $?
+fi
+
+session_name="$*"
+if [ -z "$session_name" ]; then
+  tmux set-option -pu -t "$pane" @yas_session
+  exit $?
+fi
+
+tmux set-option -p -t "$pane" @yas_session "$session_name"
