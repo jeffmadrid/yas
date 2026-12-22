@@ -27,7 +27,11 @@ j/k ⏎ p pin h/l fold q hide
 - Full-height sidebar pane on the left or right.
 - Optional persistent mode (`@yas-auto on`): every window in every session gets its own sidebar automatically while open, including newly created windows. `q` closes all sidebars everywhere; `prefix + b` toggles all of them open or closed together.
 - Tree of sessions → windows → panes: one focus marker (`●`) on the focused pane, zoom/bell flags, pane command. The header shows the tmux session name and focused pane's directory.
-- Pinned windows live under a `pinned` heading at the top, above the `sessions` heading and full tree. When nothing is pinned, the section shows a muted `None`. Press `p` to pin/unpin the selected window (or the selected session's active window), or double-click a pane, window, or pinned row; `Enter` on a pinned row switches to that window/session. Pins are shared across sidebars via `@yas-pinned`.
+- Pinned windows live under a `pinned` heading at the top, above the `sessions` heading and full tree. When nothing is pinned, the section shows a muted `None`. Press `p` to pin/unpin the selected window (or the selected session's active window), or double-click a pane, window, or pinned row; `Enter` on a pinned row switches to that window/session. While a pinned row is selected, `J`/`K` reorder it among the pinned rows. Pins are shared across sidebars via `@yas-pinned`.
+- Mutations act on the selected row: a session row on its session, a window or pinned row on its window, and a pane row on its pane. `x` asks for `y/N` confirmation in the footer; `X` skips it. `R` edits the name inline: sessions use tmux session names, windows use tmux window names, and panes store a custom `@yas_pane_name` pane option (clearing the name restores the running-command display). Killing a session’s last window also kills that session, and killing the window/session containing the sidebar closes it.
+- `n` creates a new window at the end of the selected row’s session, using that context’s directory; `N` creates a detached session. Both use tmux’s normal naming, appear in the sidebar immediately, and leave focus in the sidebar so you can rename them right away; press `Enter` to navigate to them.
+- `m` starts move mode from a pane, window, or pinned row. Navigate to a target and press `Enter`: a session row moves the source window to the end of that session, while a window or pinned row swaps the two windows. `Esc` cancels. Window IDs are preserved, so pins survive moves and swaps.
+- `/` opens a live fuzzy filter over the whole snapshot, regardless of folded state. Each whitespace-separated term must match as a case-insensitive subsequence of what a row displays (titles, window index, pinned session context, and pane agent badge). Matching rows stay selectable; nonmatching ancestors appear dimmed as context. Arrow keys move through matches, `Enter` jumps to the match and closes the filter, and `Esc` restores the previous selection and scroll. While filtering, letters are query text rather than shortcuts.
 - Live refresh and agent badges: auto-detected from the pane process tree, or set explicitly via pane options.
 - Keyboard and mouse navigation. Jumping to a window or session keeps each window's sidebar in place in persistent mode, or moves the rail with you in manual mode.
 - Pure standard library: tmux, Python 3, and curses. No daemon, no dependencies.
@@ -77,6 +81,14 @@ The key binding is created when the plugin loads; reload tmux config after chang
 | `l` / `→` | Expand the row; or move to its first child |
 | `Space` | Fold / unfold the selected session or window |
 | `p` | Pin / unpin the selected window (or its session's active window) |
+| `J` / `K` | Move the selected pinned row down / up |
+| `R` | Rename the selected session, window, or pane inline (`Enter` saves, `Esc` cancels) |
+| `x` | Kill the selected session, window, or pane after `y/N` confirmation |
+| `X` | Kill the selected session, window, or pane without confirmation |
+| `n` | Create a window in the selected row’s session |
+| `N` | Create a session |
+| `m` | Move a window to a session, or swap it with another window |
+| `/` | Fuzzy-filter sessions, windows, panes, and pinned rows |
 | `r` | Refresh now |
 | `q` / `Esc` / `Ctrl-C` | Hide sidebar(s) and restore the previous pane's focus; persistent mode hides all sidebars |
 | Mouse click | Select and jump to a row (`set -g mouse on` required) |
@@ -218,6 +230,7 @@ Hooks inherit `TMUX_PANE` when Claude Code runs inside the tmux pane. Adjust the
 - `scripts/model.py` — pure parsing, process/agent detection, tree building, and row rendering.
 - `scripts/resurrect.sh` — launcher for tmux-resurrect hook commands.
 - `scripts/yas-status` — helper for setting per-pane agent/status options.
+- `tests/test_model.py` — standard-library unit tests for fuzzy filtering, pinned reordering, pane names, and prompt scrolling (`python3 -m unittest discover -s tests`).
 
 Each running sidebar runs one `tmux list-panes`, one `show-options` read for `@yas-pinned`, and one `ps` per refresh interval. Sidebars in the active window also run a lightweight `display-message` focus probe every ~200ms. In persistent mode each window has its own sidebar process, so memory/CPU scales with the number of open windows.
 

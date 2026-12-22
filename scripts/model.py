@@ -8,7 +8,7 @@ isolation.
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Sequence
 import os
@@ -37,6 +37,7 @@ PANE_FIELDS = (
     "@yas_return_pane",
     "@yas_agent",
     "@yas_status",
+    "@yas_pane_name",
 )
 
 # ---------------------------------------------------------------------------
@@ -171,6 +172,7 @@ class Pane:
     window_flags: str
     window_zoomed: bool
     detected_agent: str = ""
+    pane_name: str = ""
 
 
 def parse_panes_output(output: str) -> list[Pane]:
@@ -206,6 +208,7 @@ def parse_panes_output(output: str) -> list[Pane]:
                 window_active=_flag(values["window_active"]),
                 window_flags=values["window_flags"].strip(),
                 window_zoomed=_flag(values["window_zoomed_flag"]),
+                pane_name=_safe(values.get("@yas_pane_name", "")).strip(),
             )
         )
     return panes
@@ -548,10 +551,117 @@ class Row:
     bell: bool = False
     dead: bool = False
     context: str = ""
+    context_only: bool = False
 
 
 def is_selectable(row: Row) -> bool:
-    return row.kind not in ("heading", "spacer", "placeholder")
+    return (
+        row.kind not in ("heading", "spacer", "placeholder")
+        and not row.context_only
+    )
+
+
+def pane_display_title(pane: Pane) -> str:
+    return pane.pane_name or pane.command or "?"
+
+
+def fuzzy_match(query: str, text: str) -> bool:
+    """Case-insensitive subsequence match for each whitespace-separated token."""
+    tokens = query.casefold().split()
+    if not tokens:
+        return True
+    haystack = text.casefold()
+    for token in tokens:
+        pos = 0
+        for ch in token:
+            pos = haystack.find(ch, pos)
+            if pos < 0:
+                return False
+            pos += 1
+    return True
+
+
+def row_search_text(row: Row) -> str:
+    if not is_selectable(row):
+        return ""
+    parts = [row.title]
+    if row.kind in ("window", "pinned"):
+        parts.append(row.index)
+    if row.kind == "pinned":
+        parts.append(row.context)
+    if row.kind == "pane" and row.badge is not None:
+        parts.append(row.badge.label)
+    return " ".join(part for part in parts if part)
+
+
+def filter_rows(rows: Sequence[Row], query: str) -> list[Row]:
+    """Keep fuzzy matches plus dimmed (unselectable) ancestor context."""
+    if not query.strip():
+        return list(rows)
+    direct = {
+        index
+        for index, row in enumerate(rows)
+        if is_selectable(row) and fuzzy_match(query, row_search_text(row))
+    }
+    if not direct:
+        return []
+    kept = set(direct)
+    for index in direct:
+        parent = parent_row_index(rows, index)
+        while parent is not None and parent not in kept:
+            kept.add(parent)
+            parent = parent_row_index(rows, parent)
+    out: list[Row] = []
+    for index, row in enumerate(rows):
+        if index not in kept:
+            continue
+        if index in direct:
+            out.append(row)
+        else:
+            out.append(replace(row, context_only=True, expandable=True, expanded=True))
+    return out
+
+
+def reorder_pinned_ids(
+    pinned_ids: Sequence[str],
+    visible_ids: Iterable[str],
+    window_id: str,
+    delta: int,
+) -> list[str]:
+    """Move a visible pinned window by delta, preserving hidden entries."""
+    ordered = list(pinned_ids)
+    visible = set(visible_ids)
+    shown = [wid for wid in ordered if wid in visible]
+    try:
+        position = shown.index(window_id)
+    except ValueError:
+        return ordered
+    target = position + delta
+    if target < 0 or target >= len(shown) or delta == 0:
+        return ordered
+    other = shown[target]
+    first = ordered.index(window_id)
+    second = ordered.index(other)
+    ordered[first], ordered[second] = ordered[second], ordered[first]
+    return ordered
+
+
+def input_viewport(text: str, cursor: int, width: int) -> tuple[str, int]:
+    """Return visible prompt text and the cursor column within width cells."""
+    cursor = max(0, min(cursor, len(text)))
+    if width <= 0:
+        return "", 0
+    start = 0
+    while start < cursor and display_width(text[start:cursor]) >= width:
+        start += 1
+    visible = text[start:]
+    cursor_col = display_width(text[start:cursor])
+    if cursor == len(text) and cursor_col >= width:
+        while start < cursor and display_width(text[start:]) >= width:
+            start += 1
+        visible = text[start:]
+        cursor_col = display_width(text[start:cursor])
+    return visible, cursor_col
 
 
 def compact_path(cwd: str, home: str | None = None, max_width: int = 18) -> str:
@@ -719,7 +829,7 @@ def build_rows(
                 continue
             active_pane = active_pane_for_window(window)
             for pane in visible:
-                pane_title = pane.command or "?"
+                pane_title = pane_display_title(pane)
                 if pane.dead:
                     pane_title = f"{pane_title} (dead)"
                 rows.append(
@@ -845,17 +955,25 @@ def compose_row(row: Row, width: int, home: str | None = None) -> list[Segment]:
     right: list[Segment] = []
     if row.kind == "session":
         glyph = "▾" if row.expanded else ("▸" if row.expandable else " ")
+        session_style = (
+            "muted" if row.context_only else ("accent" if row.active else "bold")
+        )
         left: list[Segment] = [
             (glyph, "muted"),
             (" ", "normal"),
-            (title, "accent" if row.active else "bold"),
+            (title, session_style),
         ]
         right = [(f"{row.window_count}w", "muted")]
     elif row.kind == "pinned":
         left = [
-            ("★ ", "accent"),
+            ("★ ", "muted" if row.context_only else "accent"),
             (_safe(row.index) + " ", "muted"),
-            (title, "accent" if row.active else "normal"),
+            (
+                title,
+                "muted"
+                if row.context_only
+                else ("accent" if row.active else "normal"),
+            ),
         ]
         if row.context:
             left.extend([("  ", "normal"), (_safe(row.context), "muted")])
@@ -866,11 +984,20 @@ def compose_row(row: Row, width: int, home: str | None = None) -> list[Segment]:
             ("▾" if row.expanded else ("▸" if row.expandable else " "), "muted"),
             (" ", "normal"),
             (_safe(row.index) + " ", "muted"),
-            (title, "accent" if row.active else "normal"),
+            (
+                title,
+                "muted"
+                if row.context_only
+                else ("accent" if row.active else "normal"),
+            ),
         ]
         right = _window_indicators(row)
     else:  # pane
-        title_style = "muted" if row.dead else ("accent" if row.active else "normal")
+        title_style = (
+            "muted"
+            if row.dead or row.context_only
+            else ("accent" if row.active else "normal")
+        )
         left = [
             ("  " * row.depth, "normal"),
             ("●" if row.active else " ", "accent" if row.active else "normal"),
@@ -912,8 +1039,24 @@ def compose_rule(width: int) -> list[Segment]:
 
 def compose_footer(width: int) -> list[Segment]:
     return layout_segments(
-        [("j/k ⏎ p pin h/l fold q hide", "muted")], [], width
+        [("j/k ⏎ p pin / find q hide", "muted")], [], width
     )
+
+
+def compose_input(
+    prefix: str,
+    text: str,
+    cursor: int,
+    width: int,
+    style: str = "normal",
+) -> tuple[list[Segment], int]:
+    prefix_width = display_width(prefix)
+    available = max(1, width - prefix_width)
+    visible, cursor_col = input_viewport(text, cursor, available)
+    segments = layout_segments(
+        [(prefix, "accent"), (_safe(visible), style)], [], width
+    )
+    return segments, min(width - 1, prefix_width + cursor_col)
 
 
 def compose_message(text: str, width: int, style: str = "muted") -> list[Segment]:

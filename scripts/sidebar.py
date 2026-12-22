@@ -1183,6 +1183,14 @@ def cmd_ui(cfg: Config) -> int:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class Target:
+    kind: str  # "session" | "window" | "pane"
+    session_id: str
+    window_id: str = ""
+    pane_id: str = ""
+
+
 class SidebarApp:
     def __init__(self, stdscr: curses.window, cfg: Config) -> None:
         self.stdscr = stdscr
@@ -1210,6 +1218,17 @@ class SidebarApp:
         self.use_color = False
         self.last_click_time = 0.0
         self.last_click_row = -1
+        self.mode = "normal"  # normal | confirm | rename | move | filter
+        self.target: Target | None = None
+        self.rename_text = ""
+        self.rename_cursor = 0
+        self.rename_original = ""
+        self.rename_select_key: str | None = None
+        self.filter_query = ""
+        self.filter_cursor = 0
+        self.filter_prev_key: str | None = None
+        self.filter_prev_scroll = 0
+        self.move_source_window = ""
 
         try:
             curses.curs_set(0)
@@ -1354,6 +1373,20 @@ class SidebarApp:
             own_window = self.snapshot.windows.get(own.window_id)
             own_window_id = own.window_id
             own_session_id = own_window.session_id if own_window else None
+        if self.mode == "filter":
+            all_sessions, all_windows = model.initial_expansion(self.snapshot)
+            base = model.build_rows(
+                self.snapshot,
+                all_sessions,
+                all_windows,
+                own_session_id=own_session_id,
+                own_window_id=own_window_id,
+                home=self.home,
+                pinned_ids=self.pinned,
+            )
+            self.rows = model.filter_rows(base, self.filter_query)
+            self.sync_filter_selection()
+            return
         self.rows = model.build_rows(
             self.snapshot,
             self.expanded_sessions,
@@ -1364,6 +1397,29 @@ class SidebarApp:
             pinned_ids=self.pinned,
         )
         self.sync_selection(default_window_id=own_window_id, default_session_id=own_session_id)
+
+    def sync_filter_selection(self) -> None:
+        if not self.rows:
+            self.selected_index = 0
+            self.selected_key = None
+            self.scroll = 0
+            return
+        preferred = self.selected_key
+        first: int | None = None
+        for index, row in enumerate(self.rows):
+            if not model.is_selectable(row):
+                continue
+            if first is None:
+                first = index
+            if row.key == preferred:
+                self.selected_index = index
+                return
+        if first is None:
+            self.selected_index = 0
+            self.selected_key = None
+            return
+        self.selected_index = first
+        self.selected_key = self.rows[first].key
 
     def find_selectable(self, target: int, direction: int = 1) -> int | None:
         if not self.rows:
@@ -1675,14 +1731,504 @@ class SidebarApp:
         self.pinned = pinned
         self.rebuild_rows()
 
+    # -- mutation and search actions -------------------------------------
+
+    def target_for_row(self, row: model.Row | None) -> Target | None:
+        if row is None or not model.is_selectable(row):
+            return None
+        if row.kind == "session":
+            return Target(kind="session", session_id=row.session_id)
+        if row.kind in ("window", "pinned") and row.window_id:
+            return Target(
+                kind="window",
+                session_id=row.session_id,
+                window_id=row.window_id,
+            )
+        if row.kind == "pane" and row.pane_id and row.window_id:
+            return Target(
+                kind="pane",
+                session_id=row.session_id,
+                window_id=row.window_id,
+                pane_id=row.pane_id,
+            )
+        return None
+
+    def select_key(self, key: str | None) -> bool:
+        if key is None:
+            return False
+        for index, row in enumerate(self.rows):
+            if row.key == key and model.is_selectable(row):
+                self.selected_index = index
+                self.selected_key = key
+                return True
+        return False
+
+    def open_confirm_kill(self) -> None:
+        row = self.selected_row()
+        target = self.target_for_row(row)
+        if target is None:
+            return
+        self.target = target
+        self.mode = "confirm"
+        self.error = ""
+
+    def execute_kill(self, target: Target | None = None) -> None:
+        target = target or self.target
+        if target is None:
+            return
+        if target.kind == "session":
+            args = ["kill-session", "-t", target.session_id]
+        elif target.kind == "window":
+            args = ["kill-window", "-t", target.window_id]
+        else:
+            args = ["kill-pane", "-t", target.pane_id]
+        result = tmux(args)
+        self.mode = "normal"
+        self.target = None
+        if result.returncode != 0:
+            self.error = result.stderr.strip() or f"failed to kill {target.kind}"
+            return
+        self.error = ""
+        self.last_refresh = 0.0
+        self.selected_key = None
+        self.selected_index = 0
+
+    def handle_confirm_key(self, ch: int) -> None:
+        if ch in (ord("y"), ord("Y"), curses.KEY_ENTER, 10, 13):
+            self.execute_kill()
+        else:
+            self.mode = "normal"
+            self.target = None
+
+    def open_rename(self) -> None:
+        row = self.selected_row()
+        target = self.target_for_row(row)
+        if target is None or row is None:
+            return
+        if target.kind == "pane":
+            pane = self.snapshot.panes.get(target.pane_id) if self.snapshot else None
+            name = model.pane_display_title(pane) if pane is not None else row.title
+        else:
+            name = row.title
+        self.target = target
+        self.rename_select_key = row.key
+        self.rename_text = name
+        self.rename_original = name
+        self.rename_cursor = len(name)
+        self.mode = "rename"
+        self.error = ""
+
+    def handle_rename_key(self, ch: int) -> None:
+        if ch in (27, 3):
+            self.mode = "normal"
+            self.target = None
+            return
+        if ch in (curses.KEY_ENTER, 10, 13):
+            self.commit_rename()
+            return
+        if ch in (curses.KEY_BACKSPACE, 127, 8):
+            if self.rename_cursor > 0:
+                pos = self.rename_cursor
+                self.rename_text = self.rename_text[: pos - 1] + self.rename_text[pos:]
+                self.rename_cursor -= 1
+            return
+        if ch == curses.KEY_DC:
+            pos = self.rename_cursor
+            self.rename_text = self.rename_text[:pos] + self.rename_text[pos + 1 :]
+            return
+        if ch == curses.KEY_LEFT:
+            self.rename_cursor = max(0, self.rename_cursor - 1)
+            return
+        if ch == curses.KEY_RIGHT:
+            self.rename_cursor = min(len(self.rename_text), self.rename_cursor + 1)
+            return
+        if ch == curses.KEY_HOME:
+            self.rename_cursor = 0
+            return
+        if ch == curses.KEY_END:
+            self.rename_cursor = len(self.rename_text)
+            return
+        if ch == 21:  # Ctrl-U
+            self.rename_text = self.rename_text[self.rename_cursor :]
+            self.rename_cursor = 0
+            return
+        if 32 <= ch < 127:
+            pos = self.rename_cursor
+            self.rename_text = (
+                self.rename_text[:pos] + chr(ch) + self.rename_text[pos:]
+            )
+            self.rename_cursor += 1
+
+    def commit_rename(self) -> None:
+        target = self.target
+        if target is None:
+            self.mode = "normal"
+            return
+        name = self.rename_text.strip()
+        if not name and target.kind != "pane":
+            self.error = "name cannot be empty"
+            return
+        if name == self.rename_original:
+            self.mode = "normal"
+            self.target = None
+            self.error = ""
+            return
+        if target.kind == "session":
+            result = tmux(["rename-session", "-t", target.session_id, name])
+        elif target.kind == "window":
+            result = tmux(["rename-window", "-t", target.window_id, name])
+        elif name:
+            result = tmux(
+                [
+                    "set-option",
+                    "-p",
+                    "-t",
+                    target.pane_id,
+                    "@yas_pane_name",
+                    name,
+                ]
+            )
+        else:
+            result = tmux(
+                [
+                    "set-option",
+                    "-p",
+                    "-u",
+                    "-t",
+                    target.pane_id,
+                    "@yas_pane_name",
+                ]
+            )
+        if result.returncode != 0:
+            self.error = result.stderr.strip() or f"failed to rename {target.kind}"
+            return
+        self.mode = "normal"
+        self.target = None
+        self.error = ""
+        self.selected_key = self.rename_select_key
+        self.last_refresh = 0.0
+
+    def _own_window(self) -> model.Window | None:
+        if self.snapshot is None:
+            return None
+        own = self.snapshot.panes.get(self.own_pane)
+        if own is None:
+            return None
+        return self.snapshot.windows.get(own.window_id)
+
+    def _context_cwd(self, row: model.Row | None) -> str:
+        if self.snapshot is None:
+            return ""
+        if row is not None and row.kind == "pane" and row.pane_id:
+            pane = self.snapshot.panes.get(row.pane_id)
+            return pane.cwd if pane is not None else ""
+        window: model.Window | None = None
+        if row is not None and row.window_id:
+            window = self.snapshot.windows.get(row.window_id)
+        elif row is not None and row.kind == "session":
+            session = next(
+                (s for s in self.snapshot.sessions if s.id == row.session_id),
+                None,
+            )
+            if session is not None and session.windows:
+                active = [w for w in session.windows if w.active]
+                window = active[0] if active else session.windows[0]
+        if window is None:
+            window = self._own_window()
+        if window is None:
+            return ""
+        pane = model.active_pane_for_window(window)
+        return pane.cwd if pane is not None else ""
+
+    def create_window(self) -> None:
+        if self.snapshot is None:
+            return
+        row = self.selected_row()
+        session_id = row.session_id if row is not None and row.session_id else ""
+        if not session_id:
+            own_window = self._own_window()
+            session_id = own_window.session_id if own_window is not None else ""
+        if not session_id:
+            return
+        cwd = self._context_cwd(row)
+        args: list[object] = [
+            "new-window",
+            "-d",
+            "-P",
+            "-F",
+            "#{window_id}",
+            "-t",
+            session_id,
+        ]
+        if cwd:
+            args.extend(["-c", cwd])
+        result = tmux(args)
+        if result.returncode != 0:
+            self.error = result.stderr.strip() or "failed to create window"
+            return
+        window_id = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
+        if not window_id:
+            self.error = "failed to create window"
+            return
+        self.error = ""
+        self.expanded_sessions.add(session_id)
+        self.expanded_windows.add(window_id)
+        self.selected_key = f"w:{window_id}"
+        self.last_refresh = 0.0
+
+    def create_session(self) -> None:
+        if self.snapshot is None:
+            return
+        cwd = self._context_cwd(self.selected_row())
+        args: list[object] = [
+            "new-session",
+            "-d",
+            "-P",
+            "-F",
+            "#{session_id}",
+        ]
+        if cwd:
+            args.extend(["-c", cwd])
+        result = tmux(args)
+        if result.returncode != 0:
+            self.error = result.stderr.strip() or "failed to create session"
+            return
+        session_id = result.stdout.strip().splitlines()[0] if result.stdout.strip() else ""
+        if not session_id:
+            self.error = "failed to create session"
+            return
+        self.error = ""
+        self.expanded_sessions.add(session_id)
+        self.selected_key = f"s:{session_id}"
+        self.last_refresh = 0.0
+
+    def open_move(self) -> None:
+        row = self.selected_row()
+        if row is None or not row.window_id:
+            self.error = "select a window to move"
+            return
+        self.move_source_window = row.window_id
+        self.mode = "move"
+        self.error = ""
+
+    def handle_move_key(self, ch: int) -> None:
+        if ch in (27, 3, ord("q")):
+            self.mode = "normal"
+            return
+        if ch in (curses.KEY_ENTER, 10, 13):
+            self.commit_move()
+        elif ch in (curses.KEY_UP, ord("k")):
+            self.move_selection(-1)
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            self.move_selection(1)
+        elif ch == curses.KEY_PPAGE:
+            self.move_selection(-self.page_size())
+        elif ch == curses.KEY_NPAGE:
+            self.move_selection(self.page_size())
+        elif ch in (curses.KEY_HOME, ord("g")):
+            self.select_index(0)
+        elif ch in (curses.KEY_END, ord("G")):
+            self.select_index(len(self.rows) - 1)
+
+    def commit_move(self) -> None:
+        row = self.selected_row()
+        try:
+            fresh = fetch_snapshot(self.cfg)
+        except TmuxError as exc:
+            self.error = str(exc)
+            self.mode = "normal"
+            return
+        source = fresh.windows.get(self.move_source_window)
+        if source is None:
+            self.error = "source window no longer exists"
+            self.mode = "normal"
+            return
+        if row is None:
+            self.mode = "normal"
+            return
+        target_session = ""
+        if row.kind == "session":
+            target_session = row.session_id
+            if target_session == source.session_id:
+                self.mode = "normal"
+                return
+            session_windows = [
+                w for w in fresh.windows.values() if w.session_id == target_session
+            ]
+            if not session_windows:
+                self.error = "target session no longer exists"
+                self.mode = "normal"
+                return
+            next_index = max(w.index for w in session_windows) + 1
+            result = tmux(
+                [
+                    "move-window",
+                    "-s",
+                    source.id,
+                    "-t",
+                    f"{target_session}:{next_index}",
+                ]
+            )
+        elif row.kind in ("window", "pinned") and row.window_id:
+            target_window = fresh.windows.get(row.window_id)
+            if target_window is None:
+                self.error = "target window no longer exists"
+                self.mode = "normal"
+                return
+            if target_window.id == source.id:
+                self.mode = "normal"
+                return
+            target_session = target_window.session_id
+            result = tmux(
+                ["swap-window", "-d", "-s", source.id, "-t", target_window.id]
+            )
+        else:
+            self.error = "move: pick a session or window"
+            return
+        if result.returncode != 0:
+            self.error = result.stderr.strip() or "failed to move window"
+            self.mode = "normal"
+            return
+        self.mode = "normal"
+        self.error = ""
+        self.expanded_sessions.add(source.session_id)
+        self.expanded_sessions.add(target_session)
+        self.expanded_windows.add(source.id)
+        self.selected_key = f"w:{source.id}"
+        self.last_refresh = 0.0
+
+    def reorder_pin(self, delta: int) -> None:
+        row = self.selected_row()
+        if row is None or row.kind != "pinned" or not row.window_id:
+            return
+        visible = [
+            r.window_id
+            for r in self.rows
+            if r.kind == "pinned" and r.window_id
+        ]
+        reordered = model.reorder_pinned_ids(
+            self.pinned, visible, row.window_id, delta
+        )
+        if reordered == self.pinned:
+            return
+        write_pinned_ids(reordered)
+        self.pinned = reordered
+        self.rebuild_rows()
+
+    def open_filter(self) -> None:
+        self.filter_prev_key = self.selected_key
+        self.filter_prev_scroll = self.scroll
+        self.filter_query = ""
+        self.filter_cursor = 0
+        self.error = ""
+        self.mode = "filter"
+        self.rebuild_rows()
+
+    def cancel_filter(self) -> None:
+        previous_key = self.filter_prev_key
+        previous_scroll = self.filter_prev_scroll
+        self.mode = "normal"
+        self.filter_query = ""
+        self.filter_cursor = 0
+        self.selected_key = previous_key
+        self.rebuild_rows()
+        self.scroll = previous_scroll
+
+    def accept_filter(self) -> None:
+        row = self.selected_row()
+        if row is None or not model.is_selectable(row):
+            return
+        target_key = row.key
+        if row.session_id:
+            self.expanded_sessions.add(row.session_id)
+        if row.window_id:
+            self.expanded_windows.add(row.window_id)
+        self.mode = "normal"
+        self.filter_query = ""
+        self.filter_cursor = 0
+        self.selected_key = target_key
+        self.rebuild_rows()
+        if self.select_key(target_key):
+            self.activate_selected()
+
+    def handle_filter_key(self, ch: int) -> None:
+        if ch in (27, 3):
+            self.cancel_filter()
+            return
+        if ch in (curses.KEY_ENTER, 10, 13):
+            self.accept_filter()
+            return
+        if ch in (curses.KEY_UP,):
+            self.move_selection(-1)
+            return
+        if ch in (curses.KEY_DOWN,):
+            self.move_selection(1)
+            return
+        if ch == curses.KEY_PPAGE:
+            self.move_selection(-self.page_size())
+            return
+        if ch == curses.KEY_NPAGE:
+            self.move_selection(self.page_size())
+            return
+        changed = False
+        text = self.filter_query
+        pos = self.filter_cursor
+        if ch in (curses.KEY_BACKSPACE, 127, 8):
+            if pos > 0:
+                text = text[: pos - 1] + text[pos:]
+                pos -= 1
+                changed = True
+        elif ch == curses.KEY_DC:
+            if pos < len(text):
+                text = text[:pos] + text[pos + 1 :]
+                changed = True
+        elif ch == curses.KEY_LEFT:
+            pos = max(0, pos - 1)
+        elif ch == curses.KEY_RIGHT:
+            pos = min(len(text), pos + 1)
+        elif ch == curses.KEY_HOME:
+            pos = 0
+        elif ch == curses.KEY_END:
+            pos = len(text)
+        elif ch == 21:  # Ctrl-U
+            text = text[pos:]
+            pos = 0
+            changed = True
+        elif 32 <= ch < 127:
+            text = text[:pos] + chr(ch) + text[pos:]
+            pos += 1
+            changed = True
+        self.filter_query = text
+        self.filter_cursor = pos
+        if changed:
+            self.rebuild_rows()
+
     # -- input ------------------------------------------------------------
 
     def handle_key(self, ch: int) -> None:
+        if self.mode == "confirm":
+            self.handle_confirm_key(ch)
+            return
+        if self.mode == "rename":
+            self.handle_rename_key(ch)
+            return
+        if self.mode == "move":
+            self.handle_move_key(ch)
+            return
+        if self.mode == "filter":
+            self.handle_filter_key(ch)
+            return
         if ch in (ord("q"), 27, 3):
             self.action = "hide"
             return
         if self.error and ch == ord("r"):
             self.last_refresh = 0.0
+            return
+        if ch == ord("/"):
+            self.open_filter()
+            return
+        if ch == ord("N"):
+            self.create_session()
             return
         if not self.rows:
             return
@@ -1710,6 +2256,22 @@ class SidebarApp:
             self.toggle_pin()
         elif ch == ord("r"):
             self.last_refresh = 0.0
+        elif ch == ord("x"):
+            self.open_confirm_kill()
+        elif ch == ord("X"):
+            target = self.target_for_row(self.selected_row())
+            if target is not None:
+                self.execute_kill(target)
+        elif ch == ord("R"):
+            self.open_rename()
+        elif ch == ord("n"):
+            self.create_window()
+        elif ch == ord("m"):
+            self.open_move()
+        elif ch == ord("J"):
+            self.reorder_pin(1)
+        elif ch == ord("K"):
+            self.reorder_pin(-1)
         elif ch == curses.KEY_MOUSE:
             self.handle_mouse()
 
@@ -1807,9 +2369,10 @@ class SidebarApp:
 
         if rows_view_height > 0:
             if not self.rows:
+                empty_text = "No matches" if self.mode == "filter" else "No panes"
                 self.draw_segments(
                     content_top,
-                    model.compose_message("No panes", width),
+                    model.compose_message(empty_text, width),
                     width,
                 )
             else:
@@ -1837,10 +2400,36 @@ class SidebarApp:
                         ),
                     )
 
+        prompt_cursor: tuple[int, int] | None = None
         if footer_height:
-            self.draw_segments(
-                height - 1, model.compose_footer(width), width
-            )
+            footer_y = height - 1
+            if self.mode == "filter":
+                segments, cursor_x = model.compose_input(
+                    "/", self.filter_query, self.filter_cursor, width
+                )
+                prompt_cursor = (footer_y, cursor_x)
+            elif self.mode == "rename":
+                segments, cursor_x = model.compose_input(
+                    "R> ", self.rename_text, self.rename_cursor, width
+                )
+                prompt_cursor = (footer_y, cursor_x)
+            elif self.mode == "confirm":
+                segments = model.compose_message("kill? y/N", width, "bold")
+            elif self.mode == "move":
+                segments = model.compose_message(
+                    "move: ⏎ target esc", width, "bold"
+                )
+            else:
+                segments = model.compose_footer(width)
+            self.draw_segments(footer_y, segments, width)
+        try:
+            if prompt_cursor is not None:
+                curses.curs_set(1)
+                self.stdscr.move(prompt_cursor[0], prompt_cursor[1])
+            else:
+                curses.curs_set(0)
+        except curses.error:
+            pass
         try:
             self.stdscr.refresh()
         except curses.error:
