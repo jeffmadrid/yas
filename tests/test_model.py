@@ -73,6 +73,44 @@ def make_snapshot():
     return model.build_snapshot(panes)
 
 
+class FieldSeparatorTests(unittest.TestCase):
+    def test_separator_is_not_escaped_by_tmux_formats(self):
+        # tmux 3.4+ escapes non-tab control characters in format output.
+        self.assertEqual(model.SEP, "\t")
+
+    def test_pane_title_with_separator_does_not_shift_fields(self):
+        values = [
+            "$1",
+            "dev",
+            "1",
+            "@1",
+            "1",
+            "editor",
+            "1",
+            "",
+            "0",
+            "%1",
+            "0",
+            "1",
+            "zsh",
+            "/tmp",
+            "123",
+            "0",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "title\twith\ttabs",
+        ]
+        panes = model.parse_panes_output(model.SEP.join(values))
+        self.assertEqual(len(panes), 1)
+        self.assertEqual(panes[0].id, "%1")
+        self.assertEqual(panes[0].window_name, "editor")
+        self.assertEqual(panes[0].pane_title, "title with tabs")
+
+
 class PaneNameTests(unittest.TestCase):
     def test_parse_custom_pane_name(self):
         values = [

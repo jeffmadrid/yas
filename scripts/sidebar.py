@@ -184,7 +184,7 @@ def resolve_pane_context() -> tuple[str, str, str] | None:
         result = tmux(args)
         if result.returncode != 0:
             continue
-        parts = result.stdout.rstrip("\n").split(model.SEP)
+        parts = result.stdout.rstrip("\n").split(model.SEP, 2)
         if len(parts) == 3 and parts[0].startswith("%"):
             return parts[0], parts[1], parts[2]
     return None
@@ -200,7 +200,7 @@ def list_panes_for_window(window_id: str) -> list[tuple[str, str, str, str, str]
         return []
     entries: list[tuple[str, str, str, str, str]] = []
     for line in result.stdout.splitlines():
-        parts = line.split(model.SEP)
+        parts = line.split(model.SEP, 4)
         if len(parts) >= 5:
             entries.append((parts[0], parts[1], parts[2], parts[3], parts[4]))
     return entries
@@ -258,7 +258,7 @@ def list_pane_geometry(window_id: str) -> list[tuple[str, int, int, int, int, bo
         return []
     panes: list[tuple[str, int, int, int, int, bool]] = []
     for line in result.stdout.splitlines():
-        parts = line.split(model.SEP)
+        parts = line.split(model.SEP, 5)
         if len(parts) < 6:
             continue
         try:
@@ -375,7 +375,7 @@ def restore_saved_layout(
     )
     if dims.returncode != 0:
         return
-    parts = dims.stdout.rstrip("\n").split(model.SEP)
+    parts = dims.stdout.rstrip("\n").split(model.SEP, 1)
     if len(parts) < 2:
         return
     if parts[0] != saved_width or parts[1] != saved_height:
@@ -417,7 +417,7 @@ def open_sidebar(
     result = tmux(["display-message", "-p", "-t", probe, fmt])
     if result.returncode != 0:
         return None
-    parts = result.stdout.rstrip("\n").split(model.SEP)
+    parts = result.stdout.rstrip("\n").split(model.SEP, 4)
     if len(parts) < 5:
         return None
     probe_window, width_value, zoomed, cwd, auto_rename = parts[:5]
@@ -872,7 +872,7 @@ def list_resurrect_panes() -> list[dict[str, str]]:
     names = [name for name, _code in RESURRECT_PANE_FIELDS]
     records: list[dict[str, str]] = []
     for line in result.stdout.splitlines():
-        parts = line.split(model.SEP)
+        parts = line.split(model.SEP, len(names) - 1)
         if len(parts) < len(names):
             continue
         records.append(dict(zip(names, parts)))
@@ -1176,7 +1176,7 @@ def close_sidebar(pane_id: str, *, select_return: bool = True) -> None:
     result = tmux(["display-message", "-p", "-t", pane_id, fmt])
     if result.returncode != 0:
         return
-    parts = result.stdout.rstrip("\n").split(model.SEP)
+    parts = result.stdout.rstrip("\n").split(model.SEP, 3)
     if len(parts) < 4:
         return
     active, window_id, return_pane, is_sidebar = parts[:4]
@@ -1763,7 +1763,7 @@ class SidebarApp:
             return self.own_client or None
         clients: list[tuple[str, str, int]] = []
         for line in result.stdout.splitlines():
-            parts = line.split(model.SEP)
+            parts = line.split(model.SEP, 2)
             if len(parts) >= 3:
                 try:
                     activity = int(parts[2])

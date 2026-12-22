@@ -14,7 +14,7 @@ from typing import Iterable, Mapping, Sequence
 import os
 import unicodedata
 
-SEP = "\x1f"
+SEP = "\t"
 
 PANE_FIELDS = (
     "session_id",
@@ -187,7 +187,7 @@ def parse_panes_output(output: str) -> list[Pane]:
     for line in output.splitlines():
         if not line:
             continue
-        parts = line.split(SEP)
+        parts = line.split(SEP, expected - 1)
         if len(parts) < expected:
             continue
         values = dict(zip(PANE_FIELDS, parts))
