@@ -26,7 +26,7 @@ j/k ⏎ p pin h/l fold q hide
 
 - Full-height sidebar pane on the left or right.
 - Optional persistent mode (`@yas-auto on`): every window in every session gets its own sidebar automatically while open, including newly created windows. `q` closes all sidebars everywhere; `prefix + b` toggles all of them open or closed together.
-- Tree of sessions → windows → panes: one focus marker (`●`) on the focused pane, zoom/bell flags, pane command. The header shows the tmux session name and focused pane's directory.
+- Tree of sessions → windows → panes: one focus marker (`●`) on the focused pane, zoom/bell flags, pane command. The header shows the tmux session name and focused pane's directory. Below each session row, an indented muted line shows the git branch of its active window's active pane (`⎇ branch`); long names truncate at the sidebar edge without crowding the session title or window count, and non-repo sessions omit the line. Branch lines are not selectable and are skipped by keyboard/mouse navigation.
 - Pinned windows live under a `pinned` heading at the top, above the `sessions` heading and full tree. When nothing is pinned, the section shows a muted `None`. Press `p` to pin/unpin the selected window (or the selected session's active window), or double-click a pane, window, or pinned row; `Enter` on a pinned row switches to that window/session. While a pinned row is selected, `J`/`K` reorder it among the pinned rows. Pins are shared across sidebars via `@yas-pinned`.
 - Mutations act on the selected row: a session row on its session, a window or pinned row on its window, and a pane row on its pane. `x` asks for `y/N` confirmation in the footer; `X` skips it. `R` edits the name inline: sessions use tmux session names, windows use tmux window names, and panes store a custom `@yas_pane_name` pane option (clearing the name restores the running-command display). Killing a session’s last window also kills that session, and killing the window/session containing the sidebar closes it.
 - `n` creates a new window at the end of the selected row’s session, using that context’s directory; `N` creates a detached session. Both use tmux’s normal naming, appear in the sidebar immediately, and leave focus in the sidebar so you can rename them right away; press `Enter` to navigate to them.
@@ -121,6 +121,7 @@ Set these in `~/.tmux.conf` before the plugin line (or with `tmux set -g`):
 | `@yas-width` | `27` | Sidebar width in columns. Clamped to `[12, window_width - 21]`. |
 | `@yas-position` | `left` | `left` or `right`. |
 | `@yas-refresh` | `1` | Refresh interval in seconds, clamped to `[0.2, 60]`. Invalid values use the default. |
+| `@yas-branch-refresh` | `5` | Background git branch poll interval in seconds, clamped to `[1, 60]`. Invalid values use the default. |
 | `@yas-agents` | empty | Comma-separated extra executable/script names to treat as agents. |
 | `@yas-auto` | `off` | `on` keeps a sidebar in every window of every session automatically while open (persistent mode). Reload tmux config after changing. |
 | `@yas-pinned` | empty | Comma-separated window IDs shown in the pinned section; managed by `p`. Stale IDs are pruned automatically. |
@@ -228,11 +229,13 @@ Hooks inherit `TMUX_PANE` when Claude Code runs inside the tmux pane. Adjust the
 - `scripts/toggle.sh` — finds Python 3 and runs the toggle command.
 - `scripts/sidebar.py` — tmux pane management, toggle/move/ensure logic, resurrect integration, and the curses UI.
 - `scripts/model.py` — pure parsing, process/agent detection, tree building, and row rendering.
+- `scripts/gitbranch.py` — asynchronous git branch lookup and background poller used for session rows.
 - `scripts/resurrect.sh` — launcher for tmux-resurrect hook commands.
 - `scripts/yas-status` — helper for setting per-pane agent/status options.
-- `tests/test_model.py` — standard-library unit tests for fuzzy filtering, pinned reordering, pane names, and prompt scrolling (`python3 -m unittest discover -s tests`).
+- `tests/test_model.py` — standard-library unit tests for fuzzy filtering, pinned reordering, pane names, session branches, and prompt scrolling (`python3 -m unittest discover -s tests`).
+- `tests/test_gitbranch.py` — unit tests for branch lookup, timeouts, and polling cache behavior.
 
-Each running sidebar runs one `tmux list-panes`, one `show-options` read for `@yas-pinned`, and one `ps` per refresh interval. Sidebars in the active window also run a lightweight `display-message` focus probe every ~200ms. In persistent mode each window has its own sidebar process, so memory/CPU scales with the number of open windows.
+Each running sidebar runs one `tmux list-panes`, one `show-options` read for `@yas-pinned`, and one `ps` per refresh interval. Sidebars in the active window also run a lightweight `display-message` focus probe every ~200ms. Git branches for all session rows are resolved off the UI thread by a daemon worker that polls each unique session directory on `@yas-branch-refresh`, using HEAD-only git commands with a timeout; results are cached per directory and never block drawing. In persistent mode each window has its own sidebar process, so memory/CPU scales with the number of open windows and branch polling scales with sidebars × unique session directories.
 
 ## Notes and limitations
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 import os
 import unicodedata
 
@@ -521,6 +521,15 @@ def build_snapshot(panes: Sequence[Pane]) -> Snapshot:
     )
 
 
+def session_directory(session: Session) -> str:
+    """Directory of the session's active window's active non-sidebar pane."""
+    if not session.windows:
+        return ""
+    window = next((w for w in session.windows if w.active), session.windows[0])
+    pane = active_pane_for_window(window)
+    return pane.cwd if pane is not None else ""
+
+
 def initial_expansion(snapshot: Snapshot) -> tuple[set[str], set[str]]:
     """Initial expanded keys: every session and every visible window."""
     expanded_sessions = {session.id for session in snapshot.sessions}
@@ -532,7 +541,7 @@ def initial_expansion(snapshot: Snapshot) -> tuple[set[str], set[str]]:
 
 @dataclass
 class Row:
-    kind: str  # "session" | "window" | "pane"
+    kind: str  # "session" | "branch" | "window" | "pane" | ...
     key: str
     session_id: str
     window_id: str | None
@@ -552,11 +561,12 @@ class Row:
     dead: bool = False
     context: str = ""
     context_only: bool = False
+    branch: str = ""
 
 
 def is_selectable(row: Row) -> bool:
     return (
-        row.kind not in ("heading", "spacer", "placeholder")
+        row.kind not in ("heading", "spacer", "placeholder", "branch")
         and not row.context_only
     )
 
@@ -589,6 +599,8 @@ def row_search_text(row: Row) -> str:
         parts.append(row.index)
     if row.kind == "pinned":
         parts.append(row.context)
+    if row.kind == "session" and row.branch:
+        parts.append(row.branch)
     if row.kind == "pane" and row.badge is not None:
         parts.append(row.badge.label)
     return " ".join(part for part in parts if part)
@@ -611,14 +623,17 @@ def filter_rows(rows: Sequence[Row], query: str) -> list[Row]:
         while parent is not None and parent not in kept:
             kept.add(parent)
             parent = parent_row_index(rows, parent)
+    key_index = {row.key: index for index, row in enumerate(rows)}
     out: list[Row] = []
     for index, row in enumerate(rows):
-        if index not in kept:
-            continue
         if index in direct:
             out.append(row)
-        else:
+        elif index in kept:
             out.append(replace(row, context_only=True, expandable=True, expanded=True))
+        elif row.kind == "branch":
+            parent_index = key_index.get(f"s:{row.session_id}")
+            if parent_index is not None and parent_index in kept:
+                out.append(replace(row, context_only=True))
     return out
 
 
@@ -698,6 +713,7 @@ def build_rows(
     own_window_id: str | None = None,
     home: str | None = None,
     pinned_ids: Sequence[str] = (),
+    session_branches: Mapping[str, str] | None = None,
 ) -> list[Row]:
     focused_pane_id: str | None = None
     if own_window_id:
@@ -801,8 +817,24 @@ def build_rows(
                 active=session.id == own_session_id,
                 window_count=len(session.windows),
                 attached=session.attached,
+                branch=(session_branches or {}).get(session.id, ""),
             )
         )
+        session_branch = (session_branches or {}).get(session.id, "").strip()
+        if session_branch:
+            rows.append(
+                Row(
+                    kind="branch",
+                    key=f"b:{session.id}",
+                    session_id=session.id,
+                    window_id=None,
+                    pane_id=None,
+                    depth=1,
+                    index="",
+                    title=session_branch,
+                    branch=session_branch,
+                )
+            )
         if not session_expanded:
             continue
         for window in session.windows:
@@ -952,6 +984,12 @@ def compose_row(row: Row, width: int, home: str | None = None) -> list[Segment]:
         return layout_segments([], [], width)
     if row.kind in ("heading", "placeholder"):
         return layout_segments([(title, "muted")], [], width)
+    if row.kind == "branch":
+        if not title:
+            return layout_segments([], [], width)
+        return layout_segments(
+            [("  ", "normal"), ("⎇ ", "muted"), (title, "muted")], [], width
+        )
     right: list[Segment] = []
     if row.kind == "session":
         glyph = "▾" if row.expanded else ("▸" if row.expandable else " ")

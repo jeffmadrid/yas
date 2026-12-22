@@ -28,6 +28,7 @@ from typing import Sequence
 SCRIPT_PATH = Path(__file__).resolve()
 sys.path.insert(0, str(SCRIPT_PATH.parent))
 
+import gitbranch  # noqa: E402
 import model  # noqa: E402
 
 MIN_SIDEBAR_WIDTH = 12
@@ -102,6 +103,7 @@ class Config:
     refresh: float = 1.0
     extra_agents: tuple[str, ...] = ()
     auto: bool = False
+    branch_refresh: float = 5.0
 
     @classmethod
     def load(cls) -> "Config":
@@ -130,12 +132,20 @@ class Config:
             name.strip().lower() for name in raw_agents.split(",") if name.strip()
         )
         auto = option("@yas-auto").strip().lower() in TRUTHY
+
+        try:
+            branch_refresh = float(option("@yas-branch-refresh") or 5.0)
+        except ValueError:
+            branch_refresh = 5.0
+        branch_refresh = max(1.0, min(branch_refresh, 60.0))
+
         return cls(
             width=width,
             position=position,
             refresh=refresh,
             extra_agents=extra_agents,
             auto=auto,
+            branch_refresh=branch_refresh,
         )
 
 
@@ -1229,6 +1239,8 @@ class SidebarApp:
         self.filter_prev_key: str | None = None
         self.filter_prev_scroll = 0
         self.move_source_window = ""
+        self.session_paths: dict[str, str] = {}
+        self.branch_poller = gitbranch.BranchPoller(cfg.branch_refresh)
 
         try:
             curses.curs_set(0)
@@ -1339,6 +1351,13 @@ class SidebarApp:
         if pinned != raw_pinned:
             write_pinned_ids(pinned)
         self.pinned = pinned
+        self.session_paths = {
+            session.id: model.session_directory(session)
+            for session in snapshot.sessions
+        }
+        self.branch_poller.set_targets(
+            path for path in self.session_paths.values() if path
+        )
         self.rebuild_rows()
 
     def refresh_focus(self) -> None:
@@ -1373,6 +1392,11 @@ class SidebarApp:
             own_window = self.snapshot.windows.get(own.window_id)
             own_window_id = own.window_id
             own_session_id = own_window.session_id if own_window else None
+        session_branches = {
+            session_id: self.branch_poller.branch_for(path)
+            for session_id, path in self.session_paths.items()
+            if path
+        }
         if self.mode == "filter":
             all_sessions, all_windows = model.initial_expansion(self.snapshot)
             base = model.build_rows(
@@ -1383,6 +1407,7 @@ class SidebarApp:
                 own_window_id=own_window_id,
                 home=self.home,
                 pinned_ids=self.pinned,
+                session_branches=session_branches,
             )
             self.rows = model.filter_rows(base, self.filter_query)
             self.sync_filter_selection()
@@ -1395,6 +1420,7 @@ class SidebarApp:
             own_window_id=own_window_id,
             home=self.home,
             pinned_ids=self.pinned,
+            session_branches=session_branches,
         )
         self.sync_selection(default_window_id=own_window_id, default_session_id=own_session_id)
 
@@ -2473,6 +2499,13 @@ class SidebarApp:
         if not self.own_pane:
             self.action = "quit"
             return
+        self.branch_poller.start()
+        try:
+            self._run_loop()
+        finally:
+            self.branch_poller.close()
+
+    def _run_loop(self) -> None:
         while self.action is None:
             now = time.monotonic()
             if self.snapshot is None or now - self.last_refresh >= self.cfg.refresh:

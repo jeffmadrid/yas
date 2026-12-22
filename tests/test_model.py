@@ -188,5 +188,136 @@ class InputViewportTests(unittest.TestCase):
                     self.assertIsInstance(visible, str)
 
 
+class SessionBranchTests(unittest.TestCase):
+    def test_session_directory_uses_active_window_active_pane(self):
+        pane_old = make_pane(
+            "@20", "$1", "dev", "@4", 1, "old", 0, "zsh"
+        )
+        pane_old.cwd = "/repo/old"
+        pane_old.window_active = False
+        pane_new = make_pane(
+            "@21", "$1", "dev", "@5", 2, "new", 0, "zsh"
+        )
+        pane_new.cwd = "/repo/new"
+        snapshot = model.build_snapshot([pane_old, pane_new])
+        session = snapshot.sessions[0]
+        self.assertEqual(model.session_directory(session), "/repo/new")
+
+    def test_session_directory_falls_back_without_active_window(self):
+        pane = make_pane("@22", "$1", "dev", "@6", 1, "only", 0, "zsh")
+        pane.cwd = "/repo/only"
+        pane.window_active = False
+        snapshot = model.build_snapshot([pane])
+        self.assertEqual(
+            model.session_directory(snapshot.sessions[0]), "/repo/only"
+        )
+
+    def test_build_rows_adds_branch_row_below_session(self):
+        snapshot = make_snapshot()
+        sessions, windows = model.initial_expansion(snapshot)
+        rows = model.build_rows(
+            snapshot,
+            sessions,
+            windows,
+            session_branches={"$1": "feature/x", "$2": "main"},
+        )
+        by_key = {row.key: row for row in rows}
+        self.assertEqual(by_key["s:$1"].branch, "feature/x")
+        self.assertEqual(by_key["s:$2"].branch, "main")
+        self.assertEqual(by_key["w:@1"].branch, "")
+        self.assertEqual(by_key["p:@10"].branch, "")
+        keys = [row.key for row in rows]
+        self.assertEqual(keys[keys.index("s:$1") + 1], "b:$1")
+        branch_row = by_key["b:$1"]
+        self.assertEqual(branch_row.kind, "branch")
+        self.assertEqual(branch_row.title, "feature/x")
+        self.assertFalse(model.is_selectable(branch_row))
+
+    def test_branch_row_shown_when_session_folded(self):
+        snapshot = make_snapshot()
+        rows = model.build_rows(
+            snapshot,
+            set(),
+            set(),
+            session_branches={"$1": "feature/x"},
+        )
+        by_key = {row.key: row for row in rows}
+        self.assertIn("b:$1", by_key)
+        self.assertNotIn("w:@1", by_key)
+
+    def test_filter_matches_session_branch(self):
+        snapshot = make_snapshot()
+        sessions, windows = model.initial_expansion(snapshot)
+        rows = model.build_rows(
+            snapshot,
+            sessions,
+            windows,
+            session_branches={"$1": "feature/x", "$2": "main"},
+        )
+        filtered = model.filter_rows(rows, "feature")
+        direct = [row.key for row in filtered if model.is_selectable(row)]
+        self.assertEqual(direct, ["s:$1"])
+        by_key = {row.key: row for row in filtered}
+        self.assertIn("b:$1", by_key)
+        self.assertTrue(by_key["b:$1"].context_only)
+
+    def test_session_row_keeps_window_count_without_branch(self):
+        row = model.Row(
+            kind="session",
+            key="s:$1",
+            session_id="$1",
+            window_id=None,
+            pane_id=None,
+            depth=0,
+            index="",
+            title="dev",
+            expandable=True,
+            expanded=True,
+            active=True,
+            window_count=2,
+            branch="feature/very-long-branch-name",
+        )
+        segments = model.compose_row(row, 27)
+        text = "".join(part for part, _ in segments)
+        self.assertTrue(text.startswith("▾ dev"))
+        self.assertTrue(text.endswith("2w"))
+        self.assertNotIn("⎇", text)
+
+    def test_branch_row_is_indented_and_truncated(self):
+        row = model.Row(
+            kind="branch",
+            key="b:$1",
+            session_id="$1",
+            window_id=None,
+            pane_id=None,
+            depth=1,
+            index="",
+            title="feature/very-long-branch-name",
+            branch="feature/very-long-branch-name",
+        )
+        segments = model.compose_row(row, 16)
+        text = "".join(part for part, _ in segments)
+        self.assertLessEqual(model.display_width(text), 16)
+        self.assertTrue(text.startswith("  ⎇ "))
+        self.assertIn("…", text)
+        self.assertNotIn("2w", text)
+
+    def test_branch_row_uses_available_width(self):
+        row = model.Row(
+            kind="branch",
+            key="b:$1",
+            session_id="$1",
+            window_id=None,
+            pane_id=None,
+            depth=1,
+            index="",
+            title="main",
+            branch="main",
+        )
+        segments = model.compose_row(row, 27)
+        text = "".join(part for part, _ in segments)
+        self.assertEqual(text.rstrip(), "  ⎇ main")
+
+
 if __name__ == "__main__":
     unittest.main()
